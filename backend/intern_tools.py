@@ -14,6 +14,7 @@ caller-managed isolated temp directories for instant zero-retention deletion.
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime
 import json
 import os
@@ -54,6 +55,29 @@ except Exception:
 MODEL_NAME = "gemini-2.5-flash"
 A4_WIDTH_PT = 595.28
 A4_HEIGHT_PT = 841.89
+MAX_TEXT_CHARS = 25000
+MAX_VISION_PAGES = 6
+MAX_VISION_IMAGE_BYTES = 800 * 1024
+
+
+def _decode_vision_images(page_images: Optional[List[str]]) -> List[bytes]:
+    """Decode up to 6 compact base64 JPEG page images into raw bytes (in-memory only)."""
+    if not page_images:
+        return []
+    blobs: List[bytes] = []
+    for raw in page_images[:MAX_VISION_PAGES]:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if "," in s and s.lower().startswith("data:"):
+            s = s.split(",", 1)[1].strip()
+        try:
+            data = base64.b64decode(s, validate=False)
+        except Exception:
+            continue
+        if data and len(data) <= MAX_VISION_IMAGE_BYTES:
+            blobs.append(data)
+    return blobs
 
 
 def _get_gemini_client() -> Optional[Any]:
@@ -173,14 +197,15 @@ def _add_page_number_field(paragraph: Any) -> None:
 
 # ==================== TOOL 1: 1-CLICK CASE BRIEF GENERATOR ====================
 
-def generate_case_brief(raw_text: str) -> Dict[str, Any]:
-    text = (raw_text or "").strip()
-    if not text:
+def generate_case_brief(raw_text: str, page_images: Optional[List[str]] = None) -> Dict[str, Any]:
+    text = (raw_text or "").strip()[:MAX_TEXT_CHARS]
+    img_blobs = _decode_vision_images(page_images)
+    if not text and not img_blobs:
         return {
             "ai_used": False,
             "brief": {
                 "title_citation": "Not provided",
-                "facts": "No text supplied.",
+                "facts": "No text or readable pages supplied.",
                 "issues": "",
                 "arguments_petitioner": "",
                 "arguments_respondent": "",
@@ -192,23 +217,34 @@ def generate_case_brief(raw_text: str) -> Dict[str, Any]:
     client = _get_gemini_client()
     if client is not None:
         try:
-            prompt = (
-                "You are an expert Indian law professor and court clerk. Read the judgment text below "
-                "and produce a crisp, structured Case Brief suitable for law students and advocates.\n"
+            base_prompt = (
+                "You are an expert Indian law professor and court clerk. Read the judgment content below "
+                "(text and/or scanned court page images in English or Hindi) and produce a crisp, structured "
+                "Case Brief suitable for law students and advocates.\n"
                 "Return STRICT JSON ONLY with these exact string keys:\n"
                 '{"title_citation": "", "facts": "", "issues": "", '
-                '"arguments_petitioner": "", "arguments_respondent": "", "ratio": "", "held": ""}\n\n'
-                f"Judgment Text:\n{text[:18000]}"
+                '"arguments_petitioner": "", "arguments_respondent": "", "ratio": "", "held": ""}\n'
             )
+            if img_blobs:
+                contents: Any = [base_prompt]
+                if text:
+                    contents.append(f"\nAdditional Text:\n{text}")
+                for idx, blob in enumerate(img_blobs, start=1):
+                    contents.append(f"\nPAGE {idx}:")
+                    contents.append(types.Part.from_bytes(data=blob, mime_type="image/jpeg"))
+            else:
+                contents = f"{base_prompt}\nJudgment Text:\n{text}"
+
             resp = client.models.generate_content(
                 model=MODEL_NAME,
-                contents=prompt,
+                contents=contents,
                 config=types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json"),
             )
             parsed = _extract_json(resp.text or "")
-            if parsed and parsed.get("facts"):
+            if parsed and (parsed.get("facts") or parsed.get("held") or parsed.get("title_citation")):
                 return {
                     "ai_used": True,
+                    "vision_used": bool(img_blobs),
                     "brief": {
                         "title_citation": str(parsed.get("title_citation") or "Case Brief").strip(),
                         "facts": str(parsed.get("facts") or "").strip(),
@@ -221,6 +257,22 @@ def generate_case_brief(raw_text: str) -> Dict[str, Any]:
                 }
         except Exception:
             pass
+
+    if not text and img_blobs:
+        return {
+            "ai_used": False,
+            "vision_used": False,
+            "notice": "Scanned PDF requires Gemini 2.5 Flash Vision (GEMINI_API_KEY missing or temporarily unavailable). Please retry or paste text directly.",
+            "brief": {
+                "title_citation": "Scanned PDF — AI Vision Unavailable",
+                "facts": "No selectable text was found in this PDF and Gemini Vision could not be reached.",
+                "issues": "Retry once the AI engine is active, or paste the relevant judgment text directly.",
+                "arguments_petitioner": "—",
+                "arguments_respondent": "—",
+                "ratio": "—",
+                "held": "—",
+            },
+        }
 
     # Heuristic local fallback
     lines = [" ".join(ln.split()).strip() for ln in text.splitlines() if ln.strip()]
@@ -571,23 +623,34 @@ def _sort_events_chronologically(events: List[Dict[str, str]]) -> List[Dict[str,
     ]
 
 
-def extract_list_of_dates(raw_text: str) -> Dict[str, Any]:
-    text = (raw_text or "").strip()
-    if not text:
+def extract_list_of_dates(raw_text: str, page_images: Optional[List[str]] = None) -> Dict[str, Any]:
+    text = (raw_text or "").strip()[:MAX_TEXT_CHARS]
+    img_blobs = _decode_vision_images(page_images)
+    if not text and not img_blobs:
         return {"events": [], "ai_used": False}
 
     client = _get_gemini_client()
     if client is not None:
         try:
-            prompt = (
-                "Extract all key dates and factual events chronologically from the Indian legal text below "
-                "into a clean Court 'List of Dates & Events' (Synopsis). Return STRICT JSON ONLY:\n"
-                '{"events": [{"date": "DD.MM.YYYY", "event": "Concise factual description"}]}\n\n'
-                f"Document Text:\n{text[:18000]}"
+            base_prompt = (
+                "Extract all key dates and factual events chronologically from the Indian legal content below "
+                "(text and/or scanned court page images in English or Hindi) into a clean Court "
+                "'List of Dates & Events' (Synopsis). Return STRICT JSON ONLY:\n"
+                '{"events": [{"date": "DD.MM.YYYY", "event": "Concise factual description"}]}\n'
             )
+            if img_blobs:
+                contents: Any = [base_prompt]
+                if text:
+                    contents.append(f"\nAdditional Text:\n{text}")
+                for idx, blob in enumerate(img_blobs, start=1):
+                    contents.append(f"\nPAGE {idx}:")
+                    contents.append(types.Part.from_bytes(data=blob, mime_type="image/jpeg"))
+            else:
+                contents = f"{base_prompt}\nDocument Text:\n{text}"
+
             resp = client.models.generate_content(
                 model=MODEL_NAME,
-                contents=prompt,
+                contents=contents,
                 config=types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json"),
             )
             data = _extract_json(resp.text or "")
@@ -598,9 +661,21 @@ def extract_list_of_dates(raw_text: str) -> Dict[str, Any]:
                     if isinstance(e, dict) and e.get("date") and e.get("event")
                 ]
                 if events:
-                    return {"events": _sort_events_chronologically(events[:40]), "ai_used": True}
+                    return {
+                        "events": _sort_events_chronologically(events[:40]),
+                        "ai_used": True,
+                        "vision_used": bool(img_blobs),
+                    }
         except Exception:
             pass
+
+    if not text and img_blobs:
+        return {
+            "events": [],
+            "ai_used": False,
+            "vision_used": False,
+            "notice": "Scanned PDF requires Gemini 2.5 Flash Vision (GEMINI_API_KEY missing or temporarily unavailable). Please retry or paste text directly.",
+        }
 
     # Regex fallback for common Indian legal date formats (sorted chronologically)
     date_pat = re.compile(

@@ -793,15 +793,30 @@ async def _read_uploaded_text_ephemeral(file: Optional[UploadFile], pasted_text:
     return (pasted_text or "").strip()
 
 
+def _parse_images_json(images_json: str, max_pages: int = 6) -> List[str]:
+    raw = (images_json or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid images_json payload.")
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail="images_json must be a JSON array of base64 images.")
+    return [str(item) for item in parsed[:max_pages] if isinstance(item, str) and item.strip()]
+
+
 @app.post("/api/intern/case-brief", dependencies=[Depends(rate_limit_ai)])
 async def api_case_brief(
     file: Optional[UploadFile] = File(None),
     text: str = Form(""),
+    images_json: str = Form(""),
 ) -> Dict[str, Any]:
-    raw_text = await _read_uploaded_text_ephemeral(file, text)
-    if not raw_text:
-        raise HTTPException(status_code=400, detail="Please upload a PDF/document or paste judgment text.")
-    return generate_case_brief(raw_text)
+    page_images = _parse_images_json(images_json)
+    raw_text = (await _read_uploaded_text_ephemeral(file, text))[:25000]
+    if not raw_text and not page_images:
+        raise HTTPException(status_code=400, detail="Please upload a PDF/document, scanned pages, or paste judgment text.")
+    return generate_case_brief(raw_text, page_images=page_images)
 
 
 @app.post("/api/intern/case-brief/export", dependencies=[Depends(rate_limit_export)])
@@ -834,11 +849,13 @@ def api_law_convert(req: LawConvertRequest) -> Dict[str, Any]:
 async def api_list_of_dates(
     file: Optional[UploadFile] = File(None),
     text: str = Form(""),
+    images_json: str = Form(""),
 ) -> Dict[str, Any]:
-    raw_text = await _read_uploaded_text_ephemeral(file, text)
-    if not raw_text:
-        raise HTTPException(status_code=400, detail="Please upload a PDF/document or paste petition/FIR text.")
-    return extract_list_of_dates(raw_text)
+    page_images = _parse_images_json(images_json)
+    raw_text = (await _read_uploaded_text_ephemeral(file, text))[:25000]
+    if not raw_text and not page_images:
+        raise HTTPException(status_code=400, detail="Please upload a PDF/document, scanned pages, or paste petition/FIR text.")
+    return extract_list_of_dates(raw_text, page_images=page_images)
 
 
 @app.post("/api/intern/list-of-dates/export", dependencies=[Depends(rate_limit_export)])

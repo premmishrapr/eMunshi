@@ -27,6 +27,11 @@
   const HEALTH_PING_TIMEOUT_MS = 15000;
   const HEALTH_RETRY_DELAY_MS = 5000;
   const HEALTH_MAX_RETRIES = 6;
+  const INTERN_MAX_TEXT_CHARS = 25000;
+  const INTERN_SCANNED_TEXT_THRESHOLD = 40;
+  const INTERN_VISION_MAX_PAGES = 6;
+  const INTERN_VISION_THUMB_WIDTH = 600;
+  const INTERN_VISION_JPEG_QUALITY = 0.68;
   const PDFJS_WORKER_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
   const I18N = {
@@ -435,40 +440,150 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  // Extract selectable text from PDF / TXT files client-side via pdf.js so heavy PDFs stay in-browser
-  async function extractTextFromFileClientSide(file, maxPages = 80) {
-    if (!file) return "";
+  // Prepare text (trimmed to 25,000 chars) or compact JPEG vision pages (first 6 pages @ ~600px)
+  // directly in the browser. NEVER uploads raw PDF files to Render.
+  async function preparePdfOrTextForInternAi(file, pastedText, onStatus) {
+    const cleanPasted = (pastedText || "").trim();
+    if (!file) {
+      return {
+        text: cleanPasted.slice(0, INTERN_MAX_TEXT_CHARS),
+        images: [],
+        sendRawFile: false,
+        mode: "text",
+      };
+    }
+
     const name = (file.name || "").toLowerCase();
     if (name.endsWith(".txt")) {
+      let fileText = "";
       try {
-        return (await file.text()).trim();
-      } catch (_) {
-        return "";
-      }
+        fileText = (await file.text()).trim();
+      } catch (_) {}
+      const combined = cleanPasted ? `${cleanPasted}\n\n${fileText}`.trim() : fileText;
+      return {
+        text: combined.slice(0, INTERN_MAX_TEXT_CHARS),
+        images: [],
+        sendRawFile: false,
+        mode: "text",
+      };
     }
-    if (!name.endsWith(".pdf")) return "";
+
+    if (!name.endsWith(".pdf")) {
+      // Non-PDF (.docx etc.): keep existing lightweight upload path
+      return {
+        text: cleanPasted.slice(0, INTERN_MAX_TEXT_CHARS),
+        images: [],
+        sendRawFile: true,
+        mode: "file",
+      };
+    }
+
     const pdfjs = window.pdfjsLib;
-    if (!pdfjs) return "";
+    if (!pdfjs) {
+      throw new Error(
+        state.lang === "hi"
+          ? "ब्राउज़र PDF रीडर लोड नहीं हो पाया। कृपया पेज रिफ्रेश करें या टेक्स्ट पेस्ट करें।"
+          : "Browser PDF reader (pdf.js) is not ready yet. Please refresh or paste text directly."
+      );
+    }
     if (!pdfjs.GlobalWorkerOptions.workerSrc) {
       pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
     }
+
+    if (typeof onStatus === "function") {
+      onStatus(
+        state.lang === "hi"
+          ? "ब्राउज़र में PDF से टेक्स्ट निकाला जा रहा है…"
+          : "Extracting text locally in your browser…"
+      );
+    }
+
     let pdfDoc = null;
     try {
       const buf = await file.arrayBuffer();
       pdfDoc = await pdfjs.getDocument({ data: buf }).promise;
-      const limit = Math.min(pdfDoc.numPages || 0, maxPages);
+      const totalPages = pdfDoc.numPages || 0;
+      const textLimit = Math.min(totalPages, 80);
       const chunks = [];
-      for (let p = 1; p <= limit; p++) {
+      let totalChars = 0;
+
+      for (let p = 1; p <= textLimit; p++) {
         try {
           const page = await pdfDoc.getPage(p);
           const tc = await page.getTextContent();
           const line = tc.items.map((it) => it.str || "").join(" ").replace(/\s+/g, " ").trim();
-          if (line) chunks.push(line);
+          if (line) {
+            chunks.push(line);
+            totalChars += line.length + 2;
+            if (totalChars >= INTERN_MAX_TEXT_CHARS + 500) break;
+          }
         } catch (_) {}
       }
-      return chunks.join("\n\n").trim();
-    } catch (_) {
-      return "";
+
+      const extracted = chunks.join("\n\n").trim();
+      if (extracted.length >= INTERN_SCANNED_TEXT_THRESHOLD) {
+        const combined = cleanPasted ? `${cleanPasted}\n\n${extracted}` : extracted;
+        return {
+          text: combined.slice(0, INTERN_MAX_TEXT_CHARS),
+          images: [],
+          sendRawFile: false,
+          mode: "text",
+        };
+      }
+
+      // Scanned image PDF: render only the first 6 pages as ~600px wide JPEG base64 images
+      const visionPages = Math.min(totalPages, INTERN_VISION_MAX_PAGES);
+      if (typeof onStatus === "function") {
+        onStatus(
+          state.lang === "hi"
+            ? `स्कैन की गई PDF मिली — पहले ${visionPages} पन्ने AI Vision के लिए तैयार हो रहे हैं…`
+            : `Scanned PDF detected — rendering first ${visionPages} page(s) for AI Vision…`
+        );
+      }
+
+      const images = [];
+      for (let p = 1; p <= visionPages; p++) {
+        try {
+          const page = await pdfDoc.getPage(p);
+          const baseVp = page.getViewport({ scale: 1 });
+          const scale = Math.min(2.0, Math.max(0.25, INTERN_VISION_THUMB_WIDTH / Math.max(1, baseVp.width)));
+          const vp = page.getViewport({ scale });
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(vp.width));
+          canvas.height = Math.max(1, Math.round(vp.height));
+          const ctx = canvas.getContext("2d", { alpha: false });
+          ctx.fillStyle = "#FFFFFF";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          images.push(canvas.toDataURL("image/jpeg", INTERN_VISION_JPEG_QUALITY));
+          canvas.width = 0;
+          canvas.height = 0;
+        } catch (_) {}
+      }
+
+      if (!images.length && !cleanPasted) {
+        throw new Error(
+          state.lang === "hi"
+            ? "इस PDF के पन्ने पढ़े नहीं जा सके। कृपया दूसरा PDF चुनें या टेक्स्ट पेस्ट करें।"
+            : "Could not read pages from this scanned PDF. Please try another file or paste text directly."
+        );
+      }
+
+      return {
+        text: cleanPasted.slice(0, INTERN_MAX_TEXT_CHARS),
+        images,
+        sendRawFile: false,
+        mode: images.length ? "vision" : "text",
+      };
+    } catch (err) {
+      if (err && err.message && !/pdf\.js|Could not read pages/i.test(err.message)) {
+        throw new Error(
+          state.lang === "hi"
+            ? "PDF ब्राउज़र में खोली नहीं जा सकी (पासवर्ड-सुरक्षित या खराब फाइल हो सकती है)।"
+            : "Could not open this PDF in the browser (it may be encrypted or corrupted)."
+        );
+      }
+      throw err;
     } finally {
       if (pdfDoc && typeof pdfDoc.destroy === "function") {
         try { await pdfDoc.destroy(); } catch (_) {}
@@ -732,24 +847,22 @@
       if (hint) hint.textContent = wakingAiMsg();
     }, state.backendReady ? 3000 : 150);
     try {
-      const form = new FormData();
-      let combinedText = text;
-      let sendRawFile = Boolean(file);
-      if (file) {
-        const lowerName = (file.name || "").toLowerCase();
-        if (lowerName.endsWith(".pdf") || lowerName.endsWith(".txt")) {
-          const hint = $("cbWaitHint");
-          if (hint) hint.textContent = state.lang === "hi" ? "ब्राउज़र में टेक्स्ट निकाला जा रहा है…" : "Extracting text locally in your browser…";
-          const extracted = await extractTextFromFileClientSide(file);
-          if (extracted.length >= 25) {
-            combinedText = text ? `${text}\n\n${extracted}` : extracted;
-            sendRawFile = false;
-          }
-          if (hint) hint.textContent = state.backendReady ? (state.lang === "hi" ? "AI विश्लेषण जारी है…" : "Analyzing judgment text…") : wakingAiMsg();
-        }
+      const prep = await preparePdfOrTextForInternAi(file, text, (msg) => {
+        const hint = $("cbWaitHint");
+        if (hint) hint.textContent = msg;
+      });
+      const hint = $("cbWaitHint");
+      if (hint) {
+        hint.textContent = state.backendReady
+          ? (prep.mode === "vision"
+              ? (state.lang === "hi" ? `Gemini Vision ${prep.images.length} स्कैन पन्ने पढ़ रहा है…` : `Reading ${prep.images.length} scanned page(s) with Gemini 2.5 Flash Vision…`)
+              : (state.lang === "hi" ? "AI विश्लेषण जारी है…" : "Analyzing judgment text…"))
+          : wakingAiMsg();
       }
-      if (sendRawFile && file) form.append("file", file);
-      form.append("text", combinedText);
+      const form = new FormData();
+      if (prep.sendRawFile && file) form.append("file", file);
+      form.append("text", prep.text);
+      if (prep.images.length) form.append("images_json", JSON.stringify(prep.images));
       const res = await apiFetch(`${API_BASE}/api/intern/case-brief`, { method: "POST", body: form }, API_TIMEOUT_MS);
       clearTimeout(wakeTimer);
       const data = await res.json();
@@ -775,7 +888,7 @@
       el.classList.remove("hidden");
       $("btnCbDocx").addEventListener("click", () => exportCaseBrief("docx"));
       $("btnCbPdf").addEventListener("click", () => exportCaseBrief("pdf"));
-      showNotice("");
+      showNotice(data.notice || "", "info");
     } catch (err) {
       clearTimeout(wakeTimer);
       el.classList.add("hidden");
@@ -866,21 +979,21 @@
       }
     }, state.backendReady ? 3000 : 150);
     try {
-      const form = new FormData();
-      let combinedText = text;
-      let sendRawFile = Boolean(file);
-      if (file) {
-        const lowerName = (file.name || "").toLowerCase();
-        if (lowerName.endsWith(".pdf") || lowerName.endsWith(".txt")) {
-          const extracted = await extractTextFromFileClientSide(file);
-          if (extracted.length >= 25) {
-            combinedText = text ? `${text}\n\n${extracted}` : extracted;
-            sendRawFile = false;
-          }
-        }
+      const prep = await preparePdfOrTextForInternAi(file, text, (msg) => {
+        showNotice(msg, "info");
+      });
+      if (prep.mode === "vision" && state.backendReady) {
+        showNotice(
+          state.lang === "hi"
+            ? `Gemini Vision ${prep.images.length} स्कैन पन्ने पढ़ रहा है…`
+            : `Reading ${prep.images.length} scanned page(s) with Gemini 2.5 Flash Vision…`,
+          "info"
+        );
       }
-      if (sendRawFile && file) form.append("file", file);
-      form.append("text", combinedText);
+      const form = new FormData();
+      if (prep.sendRawFile && file) form.append("file", file);
+      form.append("text", prep.text);
+      if (prep.images.length) form.append("images_json", JSON.stringify(prep.images));
       const res = await apiFetch(`${API_BASE}/api/intern/list-of-dates`, { method: "POST", body: form }, API_TIMEOUT_MS);
       clearTimeout(wakeTimer);
       const data = await res.json();
@@ -889,7 +1002,7 @@
       state.lastDates = data.events || [];
       tbody.innerHTML = "";
       if (!state.lastDates.length) {
-        tbody.innerHTML = `<tr><td colspan="2" style="text-align:center;color:var(--text-soft);padding:18px;">No dates detected in the uploaded text.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="2" style="text-align:center;color:var(--text-soft);padding:18px;">${escapeHtml(data.notice || "No dates detected in the uploaded text.")}</td></tr>`;
       } else {
         state.lastDates.forEach((ev) => {
           const tr = document.createElement("tr");
@@ -899,7 +1012,7 @@
       }
       $("btnLodDocx").classList.toggle("hidden", !state.lastDates.length);
       $("btnLodPdf").classList.toggle("hidden", !state.lastDates.length);
-      showNotice(state.lastDates.length ? "" : "No dates detected in the text.", "info");
+      showNotice(data.notice || (state.lastDates.length ? "" : "No dates detected in the text."), "info");
     } catch (err) {
       clearTimeout(wakeTimer);
       wrap.classList.add("hidden");
