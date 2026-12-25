@@ -1,30 +1,43 @@
 /* eMunshi — Instant Browser-Side e-Filing PDF Engine
-   100% Client-Side (pdf-lib + pdf.js): Zero Upload, Lazy Thumbnails (IntersectionObserver),
-   File Management (Delete / Reorder / Duplicate Prevention), Smart Auto-Bookmarking,
-   Full Bookmark Manager (Add / Edit / Remove), Visual Page Reorder/Rotate/Delete,
-   Court Page Numbering (Page 1 of N), and Auto-Generated Unbranded Index Page. */
+   100% Client-Side (pdf-lib + pdf.js):
+   - Zero Server Upload for PDF merging/formatting (handles 18–50 MB files locally)
+   - Hybrid AI Visual Auto-Bookmarking (text rules + Gemini 2.5 Flash Vision batches on scanned pages)
+   - Fast Client-Side Auto-Deskew (projection-profile -10° to +10° in 0.5° steps) + manual -1°/+1° controls
+   - Lazy Thumbnails (IntersectionObserver), Full Bookmarks Manager, Visual Reorder/Rotate/Delete
+   - Rotation-aware Court Page Numbering ("Page 1 of N") & Unbranded Times-Roman Auto Index Page */
 
 (function () {
   "use strict";
   if (typeof window === "undefined") return;
 
+  const API_BASE =
+    window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
+      ? ""
+      : "https://emunshi-api.onrender.com";
+
+  const SMART_BATCH_SIZE = 9;
+  const SMART_THUMB_WIDTH = 450;
+  const SMART_API_TIMEOUT_MS = 35000;
+
   const LEGAL_RULES = [
     { re: /\b(index|list of documents|table of contents)\b/i, label: "Index" },
     { re: /\b(memo of parties|memorandum of parties)\b/i, label: "Memo of Parties" },
-    { re: /\b(list of dates|synopsis|chronology)\b/i, label: "Synopsis & List of Dates" },
-    { re: /\b(detailed accident report|\bdar\b)\b/i, label: "Detailed Accident Report (DAR)" },
+    { re: /\b(list of dates|synopsis|chronology)\b/i, label: "Synopsis / List of Dates" },
+    { re: /\b(detailed accident report|\bdar\b)\b/i, label: "DAR (Detailed Accident Report)" },
+    { re: /\b(first accident report|\bf\.?a\.?r\.?\b)\b/i, label: "FAR (First Accident Report)" },
+    { re: /\b(first information report|\bf\.?i\.?r\.?\b)\b/i, label: "FIR" },
+    { re: /\b(charge\s*sheet|final report|challan)\b/i, label: "Charge Sheet / Final Report" },
+    { re: /\b(post\s*mortem\s*report|p\.?m\.?r\.?)\b/i, label: "Post Mortem Report" },
+    { re: /\b(medico legal|\bm\.?l\.?c\.?\b|medical record|discharge summary)\b/i, label: "MLC / Medical Record" },
+    { re: /\b(legal notice|demand notice|court notice|notice u\/s|postal receipt)\b/i, label: "Legal Notice / Court Notice" },
     { re: /\b(vakalatnama|power of attorney|memo of appearance)\b/i, label: "Vakalatnama" },
     { re: /\b(supporting affidavit|affidavit|verification)\b/i, label: "Affidavit" },
     { re: /\b(written statement|counter affidavit|reply to)\b/i, label: "Written Statement / Reply" },
     { re: /\b(rejoinder|replication)\b/i, label: "Rejoinder" },
     { re: /\b(anticipatory bail|regular bail|bail application)\b/i, label: "Bail Application" },
-    { re: /\b(writ petition|plaint|suit for|petition under|criminal complaint|memorandum of appeal|revision petition)\b/i, label: "Main Petition / Plaint" },
-    { re: /\b(first information report|\bf\.?i\.?r\.?\b)\b/i, label: "Copy of FIR" },
-    { re: /\b(charge\s*sheet|final report|challan)\b/i, label: "Charge Sheet" },
-    { re: /\b(medico legal|\bm\.?l\.?c\.?\b|post\s*mortem|medical record|discharge summary)\b/i, label: "Medical / MLC Record" },
-    { re: /\b(order sheet|impugned order|final judgment|judgment|decree)\b/i, label: "Order / Judgment" },
-    { re: /\b(legal notice|demand notice|notice u\/s|postal receipt)\b/i, label: "Legal Notice & Receipts" },
-    { re: /\b(aadhaar|aadhar|pan card|driving licen[cs]e|insurance policy|rc book|registration certificate|id proof)\b/i, label: "ID / Supporting Document" },
+    { re: /\b(writ petition|plaint|suit for|petition under|criminal complaint|memorandum of appeal|revision petition)\b/i, label: "Plaint / Petition" },
+    { re: /\b(order sheet|impugned order|final judgment|judgment|decree)\b/i, label: "Order Sheet / Judgment" },
+    { re: /\b(aadhaar|aadhar|pan card|driving licen[cs]e|insurance policy|rc book|registration certificate|id proof)\b/i, label: "Insurance / RC / DL / ID Proof" },
     { re: /\b(annexure[\s\-]*[a-z0-9\-]+)\b/i, label: null },
   ];
 
@@ -42,6 +55,12 @@
     return (bytes / (1024 * 1024)).toFixed(2) + " MB";
   }
 
+  function formatAngle(deg) {
+    const val = Math.round((Number(deg) || 0) * 10) / 10;
+    if (Math.abs(val) < 0.05) return "0°";
+    return (val > 0 ? "+" : "") + (Number.isInteger(val) ? val.toFixed(0) : val.toFixed(1)) + "°";
+  }
+
   function normalizeAnnexure(raw) {
     return String(raw || "")
       .replace(/\s+/g, " ")
@@ -54,9 +73,7 @@
     const combined = `${fileName || ""} ${(pageText || "").slice(0, 700)}`;
     for (const rule of LEGAL_RULES) {
       const m = combined.match(rule.re);
-      if (m) {
-        return rule.label ? rule.label : normalizeAnnexure(m[1]);
-      }
+      if (m) return rule.label ? rule.label : normalizeAnnexure(m[1]);
     }
     const clean = String(fileName || "Document")
       .replace(/\.[^.]+$/, "")
@@ -68,17 +85,14 @@
 
   function detectHeadingFromText(text) {
     if (!text) return null;
-    const head = text.slice(0, 700);
+    const head = text.slice(0, 750);
     for (const rule of LEGAL_RULES) {
       const m = head.match(rule.re);
-      if (m) {
-        return rule.label ? rule.label : normalizeAnnexure(m[1]);
-      }
+      if (m) return rule.label ? rule.label : normalizeAnnexure(m[1]);
     }
     return null;
   }
 
-  // Standard WinAnsi fonts (TimesRoman / Helvetica) throw on non-Latin chars like ₹ or Devanagari.
   function toWinAnsiSafe(text) {
     return String(text || "")
       .replace(/₹/g, "Rs. ")
@@ -110,29 +124,187 @@
     return lines;
   }
 
-  async function imageToJpegBytes(file) {
+  // -------------------- Fast Projection-Profile Auto-Deskew --------------------
+  // Tests angles from -10° to +10° in 0.5° steps on a small grayscale copy.
+  // Returns the correction angle in degrees (canvas ctx.rotate(deg * PI / 180)).
+  function detectDeskewAngleFromCanvas(srcCanvas) {
+    const maxDim = 300;
+    const scale = Math.min(1, maxDim / Math.max(srcCanvas.width || 1, srcCanvas.height || 1));
+    const sw = Math.max(32, Math.round(srcCanvas.width * scale));
+    const sh = Math.max(32, Math.round(srcCanvas.height * scale));
+
+    const tmp = document.createElement("canvas");
+    tmp.width = sw;
+    tmp.height = sh;
+    const tctx = tmp.getContext("2d", { willReadFrequently: true });
+    tctx.fillStyle = "#FFFFFF";
+    tctx.fillRect(0, 0, sw, sh);
+    tctx.drawImage(srcCanvas, 0, 0, sw, sh);
+
+    const data = tctx.getImageData(0, 0, sw, sh).data;
+    // Crop outer 8% edges to ignore scanner shadows / borders
+    const x0 = Math.floor(sw * 0.08);
+    const x1 = Math.ceil(sw * 0.92);
+    const y0 = Math.floor(sh * 0.08);
+    const y1 = Math.ceil(sh * 0.92);
+
+    // Estimate mean luminance inside inner region for threshold robustness
+    let lumSum = 0;
+    let lumCount = 0;
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = x0; x < x1; x += 2) {
+        const idx = (y * sw + x) * 4;
+        lumSum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        lumCount++;
+      }
+    }
+    const meanLum = lumCount ? lumSum / lumCount : 240;
+    const thresh = Math.max(70, Math.min(200, meanLum * 0.78));
+
+    // Collect dark ink pixel coordinates centered around origin
+    const rawPts = [];
+    const cx = sw * 0.5;
+    const cy = sh * 0.5;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const idx = (y * sw + x) * 4;
+        const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        if (lum < thresh) {
+          rawPts.push(x - cx, y - cy);
+        }
+      }
+    }
+
+    const totalInk = rawPts.length / 2;
+    if (totalInk < 100) return 0; // Blank or too sparse
+
+    // Downsample evenly to at most ~2500 points for <4ms execution
+    const maxPts = 2500;
+    const stride = Math.max(1, Math.floor(totalInk / maxPts));
+    const xs = [];
+    const ys = [];
+    for (let i = 0; i < totalInk; i += stride) {
+      xs.push(rawPts[i * 2]);
+      ys.push(rawPts[i * 2 + 1]);
+    }
+    const nPts = xs.length;
+    const bins = Math.ceil(Math.hypot(sw, sh)) + 4;
+    const halfBins = bins >> 1;
+    const hist = new Int32Array(bins);
+
+    function scoreAngle(deg) {
+      const rad = (deg * Math.PI) / 180;
+      const s = Math.sin(rad);
+      const c = Math.cos(rad);
+      hist.fill(0);
+      for (let i = 0; i < nPts; i++) {
+        const yr = Math.round(xs[i] * s + ys[i] * c) + halfBins;
+        if (yr >= 0 && yr < bins) hist[yr]++;
+      }
+      // Sum of squared row counts (energy of horizontal projection profile)
+      let energy = 0;
+      for (let b = 0; b < bins; b++) {
+        const v = hist[b];
+        if (v) energy += v * v;
+      }
+      return energy;
+    }
+
+    const baseline = scoreAngle(0);
+    let bestAngle = 0;
+    let bestScore = baseline;
+    for (let deg = -10; deg <= 10; deg += 0.5) {
+      if (deg === 0) continue;
+      const sc = scoreAngle(deg);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestAngle = deg;
+      }
+    }
+
+    // Apply only when improvement over 0° is meaningful (avoids jitter on straight pages)
+    if (bestAngle !== 0 && bestScore > baseline * 1.12) {
+      return Math.round(bestAngle * 10) / 10;
+    }
+    return 0;
+  }
+
+  function renderRotatedWhiteCanvas(srcDrawable, srcW, srcH, angleDeg, maxDim) {
+    const scale = Math.min(1, maxDim / Math.max(srcW || 1, srcH || 1));
+    const dw = Math.max(1, Math.round(srcW * scale));
+    const dh = Math.max(1, Math.round(srcH * scale));
+    const norm = ((angleDeg % 360) + 360) % 360;
+    const swap = Math.abs(norm - 90) < 45 || Math.abs(norm - 270) < 45;
+    const cw = swap ? dh : dw;
+    const ch = swap ? dw : dh;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.translate(cw / 2, ch / 2);
+    ctx.rotate((angleDeg * Math.PI) / 180);
+    ctx.drawImage(srcDrawable, -dw / 2, -dh / 2, dw, dh);
+    return canvas;
+  }
+
+  async function loadImageElement(src) {
+    return new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not decode image file."));
+      el.src = src;
+    });
+  }
+
+  async function imageFileToInfo(file) {
     const url = URL.createObjectURL(file);
     try {
-      const img = await new Promise((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error("Could not decode image file."));
-        el.src = url;
-      });
-      const canvas = document.createElement("canvas");
-      const maxDim = 2400; // Caps giant 12MP+ phone photos cleanly while staying razor-sharp for A4
-      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-      const ctx = canvas.getContext("2d");
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const img = await loadImageElement(url);
+      const canvas = renderRotatedWhiteCanvas(img, img.naturalWidth, img.naturalHeight, 0, 2400);
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
       if (!blob) throw new Error("Canvas image encoding failed.");
-      return new Uint8Array(await blob.arrayBuffer());
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+
+      // Compact thumbnail base64 for AI Vision scan
+      const aiCanvas = renderRotatedWhiteCanvas(img, img.naturalWidth, img.naturalHeight, 0, SMART_THUMB_WIDTH);
+      const aiBase64 = aiCanvas.toDataURL("image/jpeg", 0.62);
+
+      // Compute auto-deskew angle on standalone camera photo
+      const deskewAngle = detectDeskewAngleFromCanvas(aiCanvas);
+      return { bytes, aiBase64, deskewAngle };
     } finally {
       URL.revokeObjectURL(url);
+    }
+  }
+
+  async function fetchSmartBookmarksBatch(pagesBatch, lastLabel) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SMART_API_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${API_BASE}/api/smart-bookmarks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pages: pagesBatch, lastLabel: lastLabel || null }),
+        signal: controller.signal,
+      });
+      if (res.status === 429) {
+        const ra = res.headers.get("Retry-After") || "30";
+        return { bookmarks: [], ai_used: false, lastLabel, rateLimited: true, notice: `Rate limit reached; wait ${ra}s before continuing AI scan.` };
+      }
+      if (!res.ok) {
+        return { bookmarks: [], ai_used: false, lastLabel, notice: `AI server returned HTTP ${res.status}.` };
+      }
+      return await res.json();
+    } catch (err) {
+      const msg = err && err.name === "AbortError"
+        ? "AI server timed out (Render free tier may be waking up)."
+        : "Could not reach AI Vision endpoint right now.";
+      return { bookmarks: [], ai_used: false, lastLabel, notice: msg, networkError: true };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -181,15 +353,12 @@
       return;
     }
     if (attemptsLeft <= 0) {
-      console.error("eMunshi Instant Engine: pdf-lib or pdf.js failed to load from CDN.");
-      const target = document.getElementById("step1Section");
-      if (target) {
-        const notice = document.getElementById("globalNotice");
-        if (notice) {
-          notice.textContent = "Browser PDF engine libraries could not load. Please check your internet connection and refresh the page.";
-          notice.className = "notice error";
-          notice.classList.remove("hidden");
-        }
+      console.error("eMunshi Instant Engine: pdf-lib or pdf.js failed to load.");
+      const notice = document.getElementById("globalNotice");
+      if (notice) {
+        notice.textContent = "Browser PDF engine libraries could not load. Please check your internet connection and refresh.";
+        notice.className = "notice error";
+        notice.classList.remove("hidden");
       }
       return;
     }
@@ -213,14 +382,13 @@
     if (!panel || panel.dataset.instantMounted === "1") return;
     panel.dataset.instantMounted = "1";
 
-    // Remove stepper step-2/3 disabled ambiguity cleanly: instant desk is self-contained inside Step 1 panel
     const stepper = document.getElementById("filingStepper");
     if (stepper) stepper.classList.add("instant-single-view");
 
-    // Local state
-    let filesList = []; // { id, name, size, lastModified, isPdf, bytes, thumbUrl, pageCount, pdfDoc, bookmarkTitle, pageBookmarks }
-    let pagesList = []; // { uid, file, pageIndexInFile, rotation, thumbUrl, bookmark, renderState }
-    let customBookmarks = []; // User-added manual bookmarks not tied to a single uploaded file preview yet: { title, pageNum }
+    // State
+    let filesList = []; // { id, name, size, lastModified, isPdf, bytes, thumbUrl, pageCount, pdfDoc, bookmarkTitle, pageBookmarks, pageDeskew, aiThumbBase64 }
+    let pagesList = []; // { uid, file, pageIndexInFile, rotation, deskewAngle, isDigital, thumbUrl, bookmark, renderState }
+    let customBookmarks = [];
     let pagesDirty = false;
     let dragFromIdx = null;
     let thumbObserver = null;
@@ -228,14 +396,16 @@
     let activeRenders = 0;
     const MAX_CONCURRENT_RENDERS = 2;
     let editingPageUid = null;
+    let isScanning = false;
+    let scanEpoch = 0;
 
     panel.innerHTML = `
       <div class="em-instant">
         <div class="em-header">
-          <span class="em-badge-fast">⚡ Instant Local Engine · Zero Server Upload · 100% Free</span>
+          <span class="em-badge-fast">⚡ Instant Local Engine · AI Vision Bookmarks · Auto-Deskew</span>
           <h1 class="page-title">Prepare Court-Ready e-Filing PDF</h1>
           <p class="page-desc">
-            Merge 18–50 MB PDFs and scans directly in your browser in seconds. Files never leave your device — no timeouts, no upload crashes.
+            Merge 18–50 MB PDFs and scans directly in your browser. Scanned court pages (DAR, FIR, MLC, Vakalatnama, Annexures) are auto-bookmarked and straightened cleanly before export.
           </p>
         </div>
 
@@ -252,17 +422,28 @@
 
         <div id="emStatus" class="em-status hidden" role="status" aria-live="polite"></div>
 
-        <!-- File List Empty State / Loaded List -->
+        <!-- Smart Scan Progress Bar -->
+        <div id="emProgressWrap" class="em-progress-wrap hidden" aria-live="polite">
+          <div class="em-progress-label">
+            <span id="emProgressText">Scanning pages…</span>
+            <span id="emProgressPct">0%</span>
+          </div>
+          <div class="em-progress-track">
+            <div id="emProgressFill" class="em-progress-fill"></div>
+          </div>
+        </div>
+
+        <!-- Empty State / Loaded File List -->
         <div id="emFileEmpty" class="empty-state">
           <div class="empty-title">No files added yet</div>
-          <div class="empty-sub">Upload your Index, Petition, Affidavit, FIR, DAR, Vakalatnama, or Annexures to begin.</div>
+          <div class="empty-sub">Upload your Index, Petition, Affidavit, FIR, DAR, MLC, Vakalatnama, or Annexures to begin.</div>
         </div>
 
         <div id="emFileListWrap" class="em-section hidden">
           <div class="em-section-head">
             <strong id="emFileCount">0 files selected</strong>
             <div class="em-head-actions">
-              <button id="emDeepScanBtn" class="btn btn-secondary btn-sm" type="button">Smart Scan Inside PDFs</button>
+              <button id="emDeepScanBtn" class="btn btn-secondary btn-sm" type="button">Auto-Detect All Bookmarks</button>
             </div>
           </div>
           <div id="emFileList" class="em-file-list"></div>
@@ -275,6 +456,13 @@
             <div>
               <div class="toggle-title">Clickable PDF Bookmarks</div>
               <div class="toggle-sub">Embeds e-Filing 3.0 PDF Outline sidebar</div>
+            </div>
+          </label>
+          <label class="toggle-card">
+            <input id="emOptDeskew" type="checkbox" checked />
+            <div>
+              <div class="toggle-title">Auto-Straighten Tilted Scans</div>
+              <div class="toggle-sub">Detects &amp; corrects ±10° tilt cleanly (white fill)</div>
             </div>
           </label>
           <label class="toggle-card">
@@ -303,7 +491,7 @@
           <div class="em-section-head">
             <div>
               <h3 class="em-subtitle">Bookmarks Manager (e-Filing 3.0 Outline)</h3>
-              <p class="field-hint">Auto-detected from filenames &amp; PDF headings. Add, edit, or delete any bookmark before downloading.</p>
+              <p class="field-hint">Auto-detected from filenames, text headings &amp; Gemini Vision on scanned pages. Add, edit, or remove anytime.</p>
             </div>
             <button id="emAddBmBtn" class="btn btn-secondary btn-sm" type="button">+ Add Bookmark</button>
           </div>
@@ -322,7 +510,7 @@
           <div class="em-section-head">
             <div>
               <h2 class="section-title">Visual Page Sequence (<span id="emTotalPages">0</span> Pages)</h2>
-              <p class="field-hint">Drag cards or use ◀ ▶ to reorder · ↻ rotate · 🔖 bookmark · × delete page. Thumbnails load lazily as you scroll.</p>
+              <p class="field-hint">Drag or use ◀ ▶ to reorder · ↻ rotate · -1°/+1° straighten · 🔖 bookmark · × delete. Thumbnails load lazily.</p>
             </div>
             <button id="emDownloadBtn2" class="btn btn-primary" type="button">⬇ Download Final PDF</button>
           </div>
@@ -338,7 +526,7 @@
         </div>
       </div>
 
-      <!-- Inline Bookmark Edit Modal (replaces native prompt) -->
+      <!-- Inline Bookmark Edit Modal -->
       <div id="emBmModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="emBmModalTitle">
         <div class="modal-backdrop" id="emBmModalBackdrop"></div>
         <div class="modal-dialog em-modal-sm">
@@ -376,6 +564,19 @@
       statusEl.textContent = msg;
     }
 
+    function setProgress(label, done, total) {
+      const wrap = $("emProgressWrap");
+      if (!label || total <= 0) {
+        wrap.classList.add("hidden");
+        return;
+      }
+      const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+      $("emProgressText").textContent = label;
+      $("emProgressPct").textContent = pct + "%";
+      $("emProgressFill").style.width = pct + "%";
+      wrap.classList.remove("hidden");
+    }
+
     function releaseFileResources(fileObj) {
       if (!fileObj) return;
       if (fileObj.thumbUrl && fileObj.thumbUrl.startsWith("blob:")) {
@@ -386,6 +587,7 @@
       }
       fileObj.bytes = null;
       fileObj.pdfDoc = null;
+      fileObj.aiThumbBase64 = null;
     }
 
     function disconnectObserver() {
@@ -406,12 +608,15 @@
         for (let p = 0; p < f.pageCount; p++) {
           let bm = "";
           if (f.pageBookmarks && f.pageBookmarks[p]) bm = f.pageBookmarks[p];
-          else if (p === 0) bm = f.bookmarkTitle || "";
+          else if (p === 0 && f.bookmarkTitle) bm = f.bookmarkTitle;
+          const deskew = (f.pageDeskew && typeof f.pageDeskew[p] === "number") ? f.pageDeskew[p] : 0;
           rebuilt.push({
             uid: "pg_" + Math.random().toString(36).slice(2, 10),
             file: f,
             pageIndexInFile: p,
             rotation: 0,
+            deskewAngle: deskew,
+            isDigital: Boolean(f.pageIsDigital && f.pageIsDigital[p]),
             thumbUrl: f.isPdf ? null : f.thumbUrl,
             bookmark: bm,
             renderState: f.isPdf ? "idle" : "done",
@@ -480,14 +685,17 @@
       const list = $("emFileList");
       list.innerHTML = "";
       filesList.forEach((f, idx) => {
+        const scannedNote = f.isPdf && f.pageBookmarks
+          ? Object.keys(f.pageBookmarks).length
+          : 0;
         const row = document.createElement("div");
         row.className = "em-file-row";
         row.innerHTML = `
           <div class="em-file-info">
             <div class="em-file-name">${idx + 1}. ${escHtml(f.name)}</div>
-            <div class="em-file-meta">${formatSize(f.size)} · ${f.pageCount} page(s) · ${f.isPdf ? "PDF (1:1 lossless)" : "Image → A4"}</div>
+            <div class="em-file-meta">${formatSize(f.size)} · ${f.pageCount} page(s) · ${f.isPdf ? "PDF" : "Image → A4"}${scannedNote > 0 ? ` · ${scannedNote} bookmark(s)` : ""}</div>
           </div>
-          <input class="text-input text-sm em-bm-input" type="text" value="${escHtml(f.bookmarkTitle)}" title="Bookmark Title" placeholder="Bookmark title..." />
+          <input class="text-input text-sm em-bm-input" type="text" value="${escHtml(f.bookmarkTitle)}" title="First-page bookmark title" placeholder="Bookmark title..." />
           <div class="em-row-btns">
             <button class="btn btn-secondary btn-xs" type="button" data-act="up" ${idx === 0 ? "disabled" : ""} title="Move Up" aria-label="Move file up">↑</button>
             <button class="btn btn-secondary btn-xs" type="button" data-act="down" ${idx === filesList.length - 1 ? "disabled" : ""} title="Move Down" aria-label="Move file down">↓</button>
@@ -497,10 +705,12 @@
 
         row.querySelector(".em-bm-input").addEventListener("input", (e) => {
           f.bookmarkTitle = e.target.value;
+          if (f.pageBookmarks) f.pageBookmarks[0] = e.target.value;
           if (!pagesDirty && pagesList.length) {
             const firstPg = pagesList.find((p) => p.file.id === f.id && p.pageIndexInFile === 0);
-            if (firstPg && (!f.pageBookmarks || !f.pageBookmarks[0])) {
+            if (firstPg) {
               firstPg.bookmark = f.bookmarkTitle;
+              updateThumbBookmarkTag(firstPg.uid, firstPg.bookmark);
             }
           }
           renderBookmarksManager();
@@ -533,6 +743,8 @@
           releaseFileResources(removed);
           pagesDirty = true;
           if (!filesList.length) {
+            scanEpoch++;
+            setProgress("", 0, 0);
             pagesList = [];
             customBookmarks = [];
             disconnectObserver();
@@ -560,7 +772,7 @@
 
       bmListEl.innerHTML = "";
       if (!bms.length) {
-        bmListEl.innerHTML = `<div class="em-bm-empty">No bookmarks yet. Click “+ Add Bookmark” or edit a file's title above.</div>`;
+        bmListEl.innerHTML = `<div class="em-bm-empty">No bookmarks yet. Click “Auto-Detect All Bookmarks” or “+ Add Bookmark”.</div>`;
         return;
       }
 
@@ -570,7 +782,7 @@
         row.innerHTML = `
           <span class="em-bm-icon" aria-hidden="true">🔖</span>
           <input class="text-input text-sm em-bm-edit-title" type="text" value="${escHtml(bm.title)}" aria-label="Bookmark title" />
-          <input class="text-input text-sm em-num-input em-bm-edit-page" type="number" min="1" max="${maxPg}" value="${bm.pageIndex + 1}" ${bm.source === "custom" ? "" : "readonly title=\"Reorder page to move this bookmark\""} aria-label="Bookmark page number" />
+          <input class="text-input text-sm em-num-input em-bm-edit-page" type="number" min="1" max="${maxPg}" value="${bm.pageIndex + 1}" ${bm.source === "custom" ? "" : 'readonly title="Reorder page to move this bookmark"'} aria-label="Bookmark page number" />
           <button class="btn-del btn-del-sm" type="button" title="Remove bookmark" aria-label="Remove bookmark">×</button>
         `;
 
@@ -578,14 +790,16 @@
           const val = e.target.value;
           if (bm.source === "page") {
             const p = pagesList.find((x) => x.uid === bm.uid);
-            if (p) p.bookmark = val;
+            if (p) {
+              p.bookmark = val;
+              if (p.file.pageBookmarks) p.file.pageBookmarks[p.pageIndexInFile] = val;
+              if (p.pageIndexInFile === 0) p.file.bookmarkTitle = val;
+            }
           } else if (bm.source === "file") {
             const f = filesList.find((x) => x.id === bm.fileId);
             if (f) {
               if (bm.filePage === 0) f.bookmarkTitle = val;
-              if (f.pageBookmarks && f.pageBookmarks[bm.filePage] !== undefined) {
-                f.pageBookmarks[bm.filePage] = val;
-              }
+              if (f.pageBookmarks) f.pageBookmarks[bm.filePage] = val;
             }
           } else if (bm.source === "custom" && customBookmarks[bm.customIdx]) {
             customBookmarks[bm.customIdx].title = val;
@@ -596,8 +810,7 @@
         const pgInput = row.querySelector(".em-bm-edit-page");
         if (bm.source === "custom") {
           pgInput.addEventListener("change", (e) => {
-            const clamped = Math.max(1, Math.min(maxPg, parseInt(e.target.value, 10) || 1));
-            customBookmarks[bm.customIdx].pageNum = clamped;
+            customBookmarks[bm.customIdx].pageNum = Math.max(1, Math.min(maxPg, parseInt(e.target.value, 10) || 1));
             renderBookmarksManager();
           });
         }
@@ -608,9 +821,7 @@
             if (p) {
               p.bookmark = "";
               if (p.pageIndexInFile === 0) p.file.bookmarkTitle = "";
-              if (p.file.pageBookmarks && p.file.pageBookmarks[p.pageIndexInFile]) {
-                delete p.file.pageBookmarks[p.pageIndexInFile];
-              }
+              if (p.file.pageBookmarks) delete p.file.pageBookmarks[p.pageIndexInFile];
             }
             renderPageGrid();
           } else if (bm.source === "file") {
@@ -641,6 +852,227 @@
         const p = pagesList.find((x) => x.uid === uid);
         const sub = p ? `${p.file.name} (p.${p.pageIndexInFile + 1})` : "";
         tag.innerHTML = `<div class="em-page-sub" title="${escHtml(sub)}">${escHtml(sub)}</div>`;
+      }
+    }
+
+    function updatePageAngleUI(item) {
+      const card = panel.querySelector(`.em-page-card[data-uid="${item.uid}"]`);
+      if (!card) return;
+      const img = card.querySelector(`img[data-uid="${item.uid}"]`);
+      if (img) img.style.transform = `rotate(${item.rotation + item.deskewAngle}deg)`;
+      const badge = card.querySelector(".em-angle-badge");
+      if (badge) {
+        badge.textContent = formatAngle(item.deskewAngle);
+        badge.classList.toggle("tilted", Math.abs(item.deskewAngle) >= 0.1);
+      }
+    }
+
+    // ---------- Hybrid Smart Auto-Bookmarking + Auto-Deskew Scan ----------
+    async function runSmartAutoBookmarks(targetFilesOnly) {
+      if (isScanning || !filesList.length) return;
+      const filesToScan = targetFilesOnly && targetFilesOnly.length ? targetFilesOnly : filesList;
+      const totalScanPages = filesToScan.reduce((sum, f) => sum + f.pageCount, 0);
+      if (totalScanPages <= 0) return;
+
+      isScanning = true;
+      const myEpoch = ++scanEpoch;
+      const scanBtn = $("emDeepScanBtn");
+      if (scanBtn) scanBtn.disabled = true;
+
+      const doDeskew = Boolean($("emOptDeskew") && $("emOptDeskew").checked);
+      let processed = 0;
+      let foundCount = 0;
+      let tiltedCount = 0;
+      let lastLabel = "";
+      let aiAvailable = true;
+      let aiNotice = "";
+      const scannedBatch = []; // { pageNumber, imageBase64, fileRef, filePageIdx }
+      const globalPageMap = new Map(); // globalPageNum -> { fileRef, filePageIdx }
+
+      const applyBookmark = (fileObj, pIdx, title) => {
+        if (!fileObj.pageBookmarks) fileObj.pageBookmarks = {};
+        fileObj.pageBookmarks[pIdx] = title;
+        if (pIdx === 0) fileObj.bookmarkTitle = title;
+        if (!pagesDirty && pagesList.length) {
+          const matchPg = pagesList.find((x) => x.file.id === fileObj.id && x.pageIndexInFile === pIdx);
+          if (matchPg) {
+            matchPg.bookmark = title;
+            updateThumbBookmarkTag(matchPg.uid, title);
+          }
+        }
+        foundCount++;
+      };
+
+      const flushBatch = async (rangeLabel) => {
+        if (!scannedBatch.length || !aiAvailable || myEpoch !== scanEpoch) {
+          scannedBatch.length = 0;
+          return;
+        }
+        const batchCopy = scannedBatch.splice(0, scannedBatch.length);
+        setProgress(`AI scanning ${rangeLabel} of ${totalScanPages}…`, processed, totalScanPages);
+
+        const reqPages = batchCopy.map((b) => ({
+          pageNumber: b.pageNumber,
+          imageBase64: b.imageBase64,
+        }));
+        const res = await fetchSmartBookmarksBatch(reqPages, lastLabel);
+        if (myEpoch !== scanEpoch) return;
+
+        if (res.lastLabel) lastLabel = res.lastLabel;
+        if (Array.isArray(res.bookmarks)) {
+          res.bookmarks.forEach((bm) => {
+            const ref = globalPageMap.get(bm.pageNumber);
+            if (ref && bm.title) {
+              applyBookmark(ref.fileRef, ref.filePageIdx, bm.title);
+            }
+          });
+        }
+        if (res.notice) {
+          aiNotice = res.notice;
+          if (!res.ai_used) {
+            // Stop sending remaining scanned batches if key missing / rate limited / server unreachable
+            aiAvailable = false;
+          }
+        }
+        renderBookmarksManager();
+      };
+
+      try {
+        let globalPageNum = 0;
+        let batchStart = 0;
+
+        for (const f of filesToScan) {
+          if (myEpoch !== scanEpoch) break;
+          if (!f.pageBookmarks) f.pageBookmarks = {};
+          if (!f.pageDeskew) f.pageDeskew = {};
+          if (!f.pageIsDigital) f.pageIsDigital = {};
+
+          if (f.isPdf && f.pdfDoc) {
+            for (let p = 0; p < f.pageCount; p++) {
+              if (myEpoch !== scanEpoch) break;
+              globalPageNum++;
+              processed++;
+              setProgress(`Scanning page ${processed} of ${totalScanPages}…`, processed - 1, totalScanPages);
+
+              let pageText = "";
+              let pageObj = null;
+              try {
+                pageObj = await f.pdfDoc.getPage(p + 1);
+                const tc = await pageObj.getTextContent();
+                pageText = tc.items.map((it) => it.str).join(" ").replace(/\s+/g, " ").trim();
+              } catch (_) {}
+
+              const isDigital = pageText.length >= 40;
+              f.pageIsDigital[p] = isDigital;
+
+              if (isDigital) {
+                // Fast local heading check on digital text PDF pages (0 API calls)
+                const heading = detectHeadingFromText(pageText);
+                if (heading && heading.toLowerCase() !== lastLabel.toLowerCase()) {
+                  applyBookmark(f, p, heading);
+                  lastLabel = heading;
+                } else if (p === 0 && f.bookmarkTitle && !f.pageBookmarks[0]) {
+                  lastLabel = f.bookmarkTitle;
+                }
+              } else if (pageObj) {
+                // Scanned image page -> render compact ~450px JPEG once for BOTH AI Vision & Auto-Deskew
+                try {
+                  const baseVp = pageObj.getViewport({ scale: 1 });
+                  const aiScale = Math.min(1.0, Math.max(0.25, SMART_THUMB_WIDTH / Math.max(1, baseVp.width)));
+                  const vp = pageObj.getViewport({ scale: aiScale });
+                  const canvas = document.createElement("canvas");
+                  canvas.width = Math.max(1, Math.round(vp.width));
+                  canvas.height = Math.max(1, Math.round(vp.height));
+                  const ctx = canvas.getContext("2d", { alpha: false });
+                  ctx.fillStyle = "#FFFFFF";
+                  ctx.fillRect(0, 0, canvas.width, canvas.height);
+                  await pageObj.render({ canvasContext: ctx, viewport: vp }).promise;
+
+                  if (doDeskew) {
+                    const angle = detectDeskewAngleFromCanvas(canvas);
+                    if (Math.abs(angle) >= 0.5) {
+                      f.pageDeskew[p] = angle;
+                      tiltedCount++;
+                      const matchPg = pagesList.find((x) => x.file.id === f.id && x.pageIndexInFile === p);
+                      if (matchPg) {
+                        matchPg.deskewAngle = angle;
+                        updatePageAngleUI(matchPg);
+                      }
+                    }
+                  }
+
+                  if (aiAvailable) {
+                    const b64 = canvas.toDataURL("image/jpeg", 0.62);
+                    if (!scannedBatch.length) batchStart = globalPageNum;
+                    globalPageMap.set(globalPageNum, { fileRef: f, filePageIdx: p });
+                    scannedBatch.push({
+                      pageNumber: globalPageNum,
+                      imageBase64: b64,
+                      fileRef: f,
+                      filePageIdx: p,
+                    });
+                    if (scannedBatch.length >= SMART_BATCH_SIZE) {
+                      await flushBatch(`pages ${batchStart}-${globalPageNum}`);
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+          } else {
+            // Standalone image (camera photo)
+            globalPageNum++;
+            processed++;
+            f.pageIsDigital[0] = false;
+            if (doDeskew && typeof f.autoDeskewAngle === "number" && Math.abs(f.autoDeskewAngle) >= 0.5) {
+              f.pageDeskew[0] = f.autoDeskewAngle;
+              tiltedCount++;
+              const matchPg = pagesList.find((x) => x.file.id === f.id && x.pageIndexInFile === 0);
+              if (matchPg) {
+                matchPg.deskewAngle = f.autoDeskewAngle;
+                updatePageAngleUI(matchPg);
+              }
+            }
+            if (aiAvailable && f.aiThumbBase64) {
+              if (!scannedBatch.length) batchStart = globalPageNum;
+              globalPageMap.set(globalPageNum, { fileRef: f, filePageIdx: 0 });
+              scannedBatch.push({
+                pageNumber: globalPageNum,
+                imageBase64: f.aiThumbBase64,
+                fileRef: f,
+                filePageIdx: 0,
+              });
+              if (scannedBatch.length >= SMART_BATCH_SIZE) {
+                await flushBatch(`pages ${batchStart}-${globalPageNum}`);
+              }
+            }
+          }
+        }
+
+        if (scannedBatch.length > 0 && aiAvailable) {
+          await flushBatch(`pages ${batchStart}-${globalPageNum}`);
+        }
+
+        if (myEpoch === scanEpoch) {
+          setProgress(`Complete (${totalScanPages} pages scanned)`, totalScanPages, totalScanPages);
+          setTimeout(() => {
+            if (myEpoch === scanEpoch && !isScanning) setProgress("", 0, 0);
+          }, 2200);
+          renderFileList();
+          if (!$("emPreviewWrap").classList.contains("hidden") && pagesDirty) {
+            syncPagesFromFiles();
+            renderPageGrid();
+          }
+          const parts = [];
+          parts.push(`Detected ${foundCount} bookmark(s) across ${totalScanPages} page(s).`);
+          if (tiltedCount > 0) parts.push(`Auto-straightened ${tiltedCount} tilted scan(s).`);
+          if (aiNotice) parts.push(aiNotice);
+          setStatus(parts.join(" "), aiNotice && foundCount === 0 ? "info" : "ok");
+        }
+      } finally {
+        if (myEpoch === scanEpoch) {
+          isScanning = false;
+          if (scanBtn) scanBtn.disabled = filesList.length === 0;
+        }
       }
     }
 
@@ -681,6 +1113,21 @@
         ctx.fillStyle = "#FFFFFF";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+        // If user toggled Auto-Straighten on and this scanned page wasn't analyzed yet
+        if (
+          $("emOptDeskew") &&
+          $("emOptDeskew").checked &&
+          !item.isDigital &&
+          item.deskewAngle === 0 &&
+          !(item.file.pageDeskew && item.file.pageDeskew[item.pageIndexInFile] !== undefined)
+        ) {
+          const angle = detectDeskewAngleFromCanvas(canvas);
+          if (!item.file.pageDeskew) item.file.pageDeskew = {};
+          item.file.pageDeskew[item.pageIndexInFile] = angle;
+          item.deskewAngle = angle;
+        }
+
         item.thumbUrl = canvas.toDataURL("image/jpeg", 0.72);
         item.renderState = "done";
 
@@ -691,6 +1138,7 @@
           const skel = imgEl.parentElement && imgEl.parentElement.querySelector(".em-thumb-skel");
           if (skel) skel.remove();
         }
+        updatePageAngleUI(item);
       } catch (_) {
         item.renderState = "error";
       }
@@ -699,7 +1147,6 @@
     function setupThumbnailObserver() {
       disconnectObserver();
       if (!("IntersectionObserver" in window)) {
-        // Legacy fallback
         pagesList.forEach((p) => {
           if (p.file.isPdf && !p.thumbUrl) enqueueThumbnailRender(p);
         });
@@ -748,10 +1195,13 @@
         card.className = "em-page-card";
         card.draggable = true;
         card.dataset.idx = String(idx);
+        card.dataset.uid = p.uid;
 
         const bmHtml = p.bookmark && p.bookmark.trim()
           ? `<div class="em-bm-tag" title="${escHtml(p.bookmark)}">🔖 ${escHtml(p.bookmark)}</div>`
           : `<div class="em-page-sub" title="${escHtml(p.file.name)} (p.${p.pageIndexInFile + 1})">${escHtml(p.file.name)} (p.${p.pageIndexInFile + 1})</div>`;
+        const totalDeg = p.rotation + p.deskewAngle;
+        const isTilted = Math.abs(p.deskewAngle) >= 0.1;
 
         card.innerHTML = `
           <div class="em-page-bar">
@@ -759,8 +1209,8 @@
             <button class="btn-del btn-del-xs" type="button" data-act="del" title="Delete page" aria-label="Delete page ${idx + 1}">×</button>
           </div>
           <div class="em-thumb-wrap" data-uid="${p.uid}">
-            ${p.thumbUrl ? "" : `<div class="em-thumb-skel skeleton"></div>`}
-            <img data-uid="${p.uid}" src="${p.thumbUrl || ""}" class="${p.thumbUrl ? "loaded" : ""}" style="transform:rotate(${p.rotation}deg);" alt="Page ${idx + 1}" />
+            ${p.thumbUrl ? "" : '<div class="em-thumb-skel skeleton"></div>'}
+            <img data-uid="${p.uid}" src="${p.thumbUrl || ""}" class="${p.thumbUrl ? "loaded" : ""}" style="transform:rotate(${totalDeg}deg);" alt="Page ${idx + 1}" />
           </div>
           <div class="em-bm-slot" data-uid="${p.uid}" role="button" tabindex="0" title="Click to edit bookmark">${bmHtml}</div>
           <div class="em-page-actions">
@@ -768,6 +1218,11 @@
             <button class="em-mini-btn" type="button" data-act="rot" title="Rotate 90°" aria-label="Rotate page 90 degrees">↻</button>
             <button class="em-mini-btn" type="button" data-act="bm" title="Add or edit bookmark" aria-label="Set bookmark">🔖</button>
             <button class="em-mini-btn" type="button" data-act="right" ${idx === pagesList.length - 1 ? "disabled" : ""} title="Move right" aria-label="Move page right">▶</button>
+          </div>
+          <div class="em-deskew-row">
+            <button class="em-deskew-btn" type="button" data-act="tilt-left" title="Tilt -1° (counter-clockwise)">-1°</button>
+            <span class="em-angle-badge${isTilted ? " tilted" : ""}" title="Click to reset tilt to 0°" style="cursor:pointer;">${formatAngle(p.deskewAngle)}</span>
+            <button class="em-deskew-btn" type="button" data-act="tilt-right" title="Tilt +1° (clockwise)">+1°</button>
           </div>
         `;
 
@@ -807,8 +1262,25 @@
         });
         card.querySelector('[data-act="rot"]').addEventListener("click", () => {
           p.rotation = (p.rotation + 90) % 360;
-          const img = card.querySelector(`img[data-uid="${p.uid}"]`);
-          if (img) img.style.transform = `rotate(${p.rotation}deg)`;
+          updatePageAngleUI(p);
+        });
+        card.querySelector('[data-act="tilt-left"]').addEventListener("click", () => {
+          p.deskewAngle = Math.max(-15, Math.round((p.deskewAngle - 1) * 10) / 10);
+          if (!p.file.pageDeskew) p.file.pageDeskew = {};
+          p.file.pageDeskew[p.pageIndexInFile] = p.deskewAngle;
+          updatePageAngleUI(p);
+        });
+        card.querySelector('[data-act="tilt-right"]').addEventListener("click", () => {
+          p.deskewAngle = Math.min(15, Math.round((p.deskewAngle + 1) * 10) / 10);
+          if (!p.file.pageDeskew) p.file.pageDeskew = {};
+          p.file.pageDeskew[p.pageIndexInFile] = p.deskewAngle;
+          updatePageAngleUI(p);
+        });
+        card.querySelector(".em-angle-badge").addEventListener("click", () => {
+          p.deskewAngle = 0;
+          if (!p.file.pageDeskew) p.file.pageDeskew = {};
+          p.file.pageDeskew[p.pageIndexInFile] = 0;
+          updatePageAngleUI(p);
         });
         card.querySelector('[data-act="del"]').addEventListener("click", () => {
           pagesList.splice(idx, 1);
@@ -862,6 +1334,9 @@
         const val = $("emBmModalInput").value.trim();
         if (p) {
           p.bookmark = val;
+          if (!p.file.pageBookmarks) p.file.pageBookmarks = {};
+          if (val) p.file.pageBookmarks[p.pageIndexInFile] = val;
+          else delete p.file.pageBookmarks[p.pageIndexInFile];
           updateThumbBookmarkTag(p.uid, val);
           renderBookmarksManager();
         }
@@ -878,9 +1353,7 @@
     // ---------- Add Bookmark Row ----------
     $("emAddBmBtn").addEventListener("click", () => {
       $("emBmAddRow").classList.toggle("hidden");
-      if (!$("emBmAddRow").classList.contains("hidden")) {
-        $("emNewBmTitle").focus();
-      }
+      if (!$("emBmAddRow").classList.contains("hidden")) $("emNewBmTitle").focus();
     });
     $("emCancelNewBm").addEventListener("click", () => {
       $("emBmAddRow").classList.add("hidden");
@@ -925,6 +1398,8 @@
 
     $("emClearBtn").addEventListener("click", (e) => {
       e.stopPropagation();
+      scanEpoch++;
+      setProgress("", 0, 0);
       disconnectObserver();
       filesList.forEach(releaseFileResources);
       filesList = [];
@@ -939,11 +1414,11 @@
     async function handleFiles(fileListObj) {
       const incoming = Array.from(fileListObj || []);
       if (!incoming.length) return;
-      setStatus(`Reading ${incoming.length} file(s) locally & detecting legal headings…`, "info");
+      setStatus(`Reading ${incoming.length} file(s) locally…`, "info");
 
-      let added = 0;
+      const newlyAdded = [];
       let skippedDup = 0;
-      let errors = [];
+      const errors = [];
 
       for (const f of incoming) {
         if (filesList.some((x) => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) {
@@ -969,7 +1444,7 @@
               firstPageText = tc.items.map((it) => it.str).join(" ");
             } catch (_) {}
 
-            filesList.push({
+            const fileObj = {
               id: "f_" + Math.random().toString(36).slice(2, 10),
               name: f.name,
               size: f.size,
@@ -977,29 +1452,40 @@
               isPdf: true,
               bytes: rawBytes,
               thumbUrl: null,
+              aiThumbBase64: null,
+              autoDeskewAngle: 0,
               pageCount: pdfDoc.numPages,
               pdfDoc,
               bookmarkTitle: guessTitle(f.name, firstPageText),
               pageBookmarks: {},
-            });
-            added++;
+              pageDeskew: {},
+              pageIsDigital: {},
+            };
+            filesList.push(fileObj);
+            newlyAdded.push(fileObj);
           } else {
-            const jpgBytes = await imageToJpegBytes(f);
+            const info = await imageFileToInfo(f);
             const thumbUrl = URL.createObjectURL(f);
-            filesList.push({
+            const deskewAngle = $("emOptDeskew") && $("emOptDeskew").checked ? info.deskewAngle : 0;
+            const fileObj = {
               id: "f_" + Math.random().toString(36).slice(2, 10),
               name: f.name,
               size: f.size,
               lastModified: f.lastModified,
               isPdf: false,
-              bytes: jpgBytes,
+              bytes: info.bytes,
               thumbUrl,
+              aiThumbBase64: info.aiBase64,
+              autoDeskewAngle: info.deskewAngle,
               pageCount: 1,
               pdfDoc: null,
               bookmarkTitle: guessTitle(f.name, ""),
               pageBookmarks: {},
-            });
-            added++;
+              pageDeskew: { 0: deskewAngle },
+              pageIsDigital: { 0: false },
+            };
+            filesList.push(fileObj);
+            newlyAdded.push(fileObj);
           }
         } catch (err) {
           console.error("Failed reading file:", f.name, err);
@@ -1007,75 +1493,64 @@
         }
       }
 
-      if (added > 0) pagesDirty = true;
+      if (newlyAdded.length > 0) pagesDirty = true;
       renderFileList();
-      if (added > 0 && !$("emPreviewWrap").classList.contains("hidden")) {
+      if (newlyAdded.length > 0 && !$("emPreviewWrap").classList.contains("hidden")) {
         syncPagesFromFiles();
         renderPageGrid();
       }
 
-      const notes = [];
-      if (added > 0) notes.push(`Added ${added} file(s).`);
-      if (skippedDup > 0) notes.push(`Skipped ${skippedDup} duplicate(s).`);
       if (errors.length) {
-        setStatus(`${notes.join(" ")} Failed: ${errors.join("; ")}`, "err");
-      } else if (added > 0 || skippedDup > 0) {
-        setStatus(`${notes.join(" ")} Click Preview to reorder lazily, or Download immediately.`, "ok");
+        setStatus(`Added ${newlyAdded.length} file(s). Failed: ${errors.join("; ")}`, "err");
+      } else if (skippedDup > 0 && newlyAdded.length === 0) {
+        setStatus(`Skipped ${skippedDup} duplicate file(s).`, "info");
+      } else if (newlyAdded.length > 0) {
+        setStatus(`Added ${newlyAdded.length} file(s)${skippedDup ? ` (skipped ${skippedDup} duplicate)` : ""}. Running smart scan…`, "info");
+        // Automatically detect bookmarks & deskew angles for newly uploaded files
+        runSmartAutoBookmarks(newlyAdded);
       }
     }
 
-    // Smart deep-scan inside multi-page PDFs to detect internal section headings
-    $("emDeepScanBtn").addEventListener("click", async () => {
-      if (!filesList.length) return;
-      const btn = $("emDeepScanBtn");
-      btn.disabled = true;
-      setStatus("Scanning inside PDFs for headings (Index, Memo of Parties, DAR, FIR, Plaint, Affidavit, Annexures)…", "info");
-      let found = 0;
+    $("emDeepScanBtn").addEventListener("click", () => runSmartAutoBookmarks(null));
 
-      for (const f of filesList) {
-        if (!f.isPdf || !f.pdfDoc) continue;
-        f.pageBookmarks = {};
-        let lastLabel = "";
-        const maxScan = Math.min(f.pageCount, 200);
-        for (let p = 1; p <= maxScan; p++) {
-          try {
-            const page = await f.pdfDoc.getPage(p);
-            const tc = await page.getTextContent();
-            const txt = tc.items.map((i) => i.str).join(" ");
-            const heading = detectHeadingFromText(txt);
-            if (heading && heading !== lastLabel) {
-              f.pageBookmarks[p - 1] = heading;
-              lastLabel = heading;
-              found++;
+    $("emOptDeskew").addEventListener("change", (e) => {
+      if (!e.target.checked) {
+        // Clear auto-applied deskew angles cleanly on preview
+        filesList.forEach((f) => { f.pageDeskew = {}; });
+        pagesList.forEach((p) => {
+          p.deskewAngle = 0;
+          updatePageAngleUI(p);
+        });
+        setStatus("Auto-straighten disabled (manual -1°/+1° controls remain active).", "info");
+      } else if (filesList.length > 0) {
+        // Re-apply stored camera photo angles and trigger scan for scanned PDF pages
+        filesList.forEach((f) => {
+          if (!f.isPdf && f.autoDeskewAngle) {
+            f.pageDeskew = { 0: f.autoDeskewAngle };
+          }
+        });
+        if (pagesList.length) {
+          pagesList.forEach((p) => {
+            if (!p.file.isPdf && p.file.autoDeskewAngle) {
+              p.deskewAngle = p.file.autoDeskewAngle;
+              updatePageAngleUI(p);
             }
-          } catch (_) {}
+          });
         }
+        runSmartAutoBookmarks(null);
       }
-
-      pagesDirty = true;
-      if (!$("emPreviewWrap").classList.contains("hidden")) {
-        syncPagesFromFiles();
-        renderPageGrid();
-      } else {
-        renderBookmarksManager();
-      }
-      btn.disabled = false;
-      setStatus(`Smart Scan complete: ${found} section bookmark(s) detected across your PDFs.`, "ok");
     });
 
-    // Preview button
     $("emPreviewBtn").addEventListener("click", () => {
       if (!filesList.length) return;
-      if (!pagesList.length || pagesDirty) {
-        syncPagesFromFiles();
-      }
+      if (!pagesList.length || pagesDirty) syncPagesFromFiles();
       $("emPreviewWrap").classList.remove("hidden");
       renderPageGrid();
       setStatus(`Preview ready (${pagesList.length} pages). Thumbnails load lazily as you scroll.`, "ok");
       $("emPreviewWrap").scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
-    // ---------- Export Final Court-Ready PDF ----------
+    // ---------- Export Final Court-Ready PDF (with White-Fill Deskew & e-Filing 3.0 Outlines) ----------
     async function exportFinalPdf() {
       if (!filesList.length) return;
       const dl1 = $("emDownloadBtn");
@@ -1086,9 +1561,7 @@
 
       try {
         const { PDFDocument, StandardFonts, rgb, degrees } = window.PDFLib;
-        if (!pagesList.length || pagesDirty) {
-          syncPagesFromFiles();
-        }
+        if (!pagesList.length || pagesDirty) syncPagesFromFiles();
         if (!pagesList.length) {
           setStatus("No pages available to export.", "err");
           return;
@@ -1104,7 +1577,10 @@
             bookmarks.push({ title: item.bookmark.trim(), pageIndex: i });
           }
 
-          if (item.file.isPdf) {
+          const hasDeskew = Math.abs(item.deskewAngle || 0) >= 0.1;
+
+          if (item.file.isPdf && !hasDeskew) {
+            // 100% lossless 1:1 vector preservation when no fractional deskew is needed
             let src = loadedSources.get(item.file.id);
             if (!src) {
               src = await PDFDocument.load(item.file.bytes, { ignoreEncryption: true });
@@ -1116,9 +1592,66 @@
               copied.setRotation(degrees((cur + item.rotation) % 360));
             }
             outPdf.addPage(copied);
+          } else if (item.file.isPdf && hasDeskew) {
+            // Fractional deskew on scanned PDF page: render with solid white fill (zero black corners)
+            const pgObj = await item.file.pdfDoc.getPage(item.pageIndexInFile + 1);
+            const baseVp = pgObj.getViewport({ scale: 1 });
+            const printScale = Math.min(2.2, Math.max(1.2, 2000 / Math.max(1, baseVp.width, baseVp.height)));
+            const vp = pgObj.getViewport({ scale: printScale });
+
+            const rawCanvas = document.createElement("canvas");
+            rawCanvas.width = Math.max(1, Math.round(vp.width));
+            rawCanvas.height = Math.max(1, Math.round(vp.height));
+            const rctx = rawCanvas.getContext("2d", { alpha: false });
+            rctx.fillStyle = "#FFFFFF";
+            rctx.fillRect(0, 0, rawCanvas.width, rawCanvas.height);
+            await pgObj.render({ canvasContext: rctx, viewport: vp }).promise;
+
+            const straightened = renderRotatedWhiteCanvas(
+              rawCanvas,
+              rawCanvas.width,
+              rawCanvas.height,
+              item.rotation + item.deskewAngle,
+              2200
+            );
+            const blob = await new Promise((resolve) => straightened.toBlob(resolve, "image/jpeg", 0.88));
+            const jpgBytes = new Uint8Array(await blob.arrayBuffer());
+            const img = await outPdf.embedJpg(jpgBytes);
+            const isLandscape = img.width > img.height;
+            const pgW = isLandscape ? 841.89 : 595.28;
+            const pgH = isLandscape ? 595.28 : 841.89;
+            const page = outPdf.addPage([pgW, pgH]);
+            page.drawRectangle({ x: 0, y: 0, width: pgW, height: pgH, color: rgb(1, 1, 1) });
+            const sc = Math.min(pgW / img.width, pgH / img.height);
+            const w = img.width * sc;
+            const h = img.height * sc;
+            page.drawImage(img, { x: (pgW - w) / 2, y: (pgH - h) / 2, width: w, height: h });
           } else {
+            // Standalone image page (with optional deskew + 90° rotation + white fill)
+            const imgUrl = URL.createObjectURL(new Blob([item.file.bytes], { type: "image/jpeg" }));
+            let finalJpgBytes = item.file.bytes;
+            let applyPdfRot = item.rotation;
+            try {
+              if (hasDeskew || item.rotation) {
+                const imgEl = await loadImageElement(imgUrl);
+                const straightened = renderRotatedWhiteCanvas(
+                  imgEl,
+                  imgEl.naturalWidth,
+                  imgEl.naturalHeight,
+                  item.rotation + item.deskewAngle,
+                  2200
+                );
+                const blob = await new Promise((resolve) => straightened.toBlob(resolve, "image/jpeg", 0.88));
+                finalJpgBytes = new Uint8Array(await blob.arrayBuffer());
+                applyPdfRot = 0;
+              }
+            } finally {
+              URL.revokeObjectURL(imgUrl);
+            }
+
             const page = outPdf.addPage([595.28, 841.89]); // A4
-            const img = await outPdf.embedJpg(item.file.bytes);
+            page.drawRectangle({ x: 0, y: 0, width: 595.28, height: 841.89, color: rgb(1, 1, 1) });
+            const img = await outPdf.embedJpg(finalJpgBytes);
             const leftMargin = 48;
             const otherMargin = 28;
             const maxW = 595.28 - leftMargin - otherMargin;
@@ -1132,13 +1665,11 @@
               width: w,
               height: h,
             });
-            if (item.rotation) {
-              page.setRotation(degrees(item.rotation));
-            }
+            if (applyPdfRot) page.setRotation(degrees(applyPdfRot));
           }
         }
 
-        // Merge any user-added custom bookmarks
+        // Merge custom bookmarks
         const contentPageCount = outPdf.getPageCount();
         customBookmarks.forEach((cb) => {
           if (cb.title && cb.title.trim()) {
@@ -1151,8 +1682,7 @@
         const fontBold = await outPdf.embedFont(StandardFonts.TimesRomanBold);
         const fontReg = await outPdf.embedFont(StandardFonts.TimesRoman);
 
-        // Optional Auto-Generated Unbranded Court Index Page(s)
-        let indexPagesInserted = 0;
+        // Optional Auto-Generated Unbranded Court Index Page(s) — exact two-pass page math
         if ($("emOptIndex").checked && bookmarks.length > 0) {
           const ml = 50;
           const mr = 46;
@@ -1160,8 +1690,8 @@
           const colPart = ml + 42;
           const colPg = ml + 412;
           const colEnd = 595.28 - mr;
-
           const indexPages = [];
+
           const createIdxPage = (isFirst) => {
             const pg = outPdf.insertPage(indexPages.length, [595.28, 841.89]);
             indexPages.push(pg);
@@ -1189,7 +1719,6 @@
             pg.drawText(sig, { x: colEnd - sw, y: 60, size: 11, font: fontReg, color: rgb(0, 0, 0) });
           };
 
-          // Two-pass layout for 100% exact page count even with wrapped multi-line bookmark titles
           const rawRows = bookmarks.map((b, k) => {
             const wrapped = wrapPdfText(b.title, fontReg, 11, colPg - colPart - 16).slice(0, 3);
             const rowH = Math.max(24, wrapped.length * 14 + 10);
@@ -1213,15 +1742,12 @@
               stateIdx = createIdxPage(false);
             }
             const startPg = rm.pageIndex + 1 + simPages;
-            const nextPg = rawRows[k + 1]
-              ? rawRows[k + 1].pageIndex + simPages
-              : finalTotalPages;
+            const nextPg = rawRows[k + 1] ? rawRows[k + 1].pageIndex + simPages : finalTotalPages;
             const endPg = Math.max(startPg, nextPg);
             const yBot = stateIdx.y - rm.rowH;
             stateIdx.pg.drawRectangle({ x: colSr, y: yBot, width: colEnd - colSr, height: rm.rowH, borderColor: rgb(0.2, 0.2, 0.2), borderWidth: 0.5 });
             stateIdx.pg.drawLine({ start: { x: colPart, y: yBot }, end: { x: colPart, y: stateIdx.y }, thickness: 0.5 });
             stateIdx.pg.drawLine({ start: { x: colPg, y: yBot }, end: { x: colPg, y: stateIdx.y }, thickness: 0.5 });
-
             stateIdx.pg.drawText(`${rm.idx}.`, { x: colSr + 10, y: stateIdx.y - 16, size: 11, font: fontReg });
             rm.wrapped.forEach((line, li) => {
               stateIdx.pg.drawText(line, { x: colPart + 8, y: stateIdx.y - 16 - li * 14, size: 11, font: fontReg });
@@ -1232,8 +1758,7 @@
           });
           drawIdxFooter(stateIdx.pg);
 
-          indexPagesInserted = indexPages.length;
-          bookmarks.forEach((b) => { b.pageIndex += indexPagesInserted; });
+          bookmarks.forEach((b) => { b.pageIndex += indexPages.length; });
           bookmarks.unshift({ title: "Index", pageIndex: 0 });
         }
 
@@ -1271,12 +1796,12 @@
           });
         }
 
-        // Embed Clickable PDF Bookmarks
+        // Embed Clickable PDF Bookmarks (e-Filing 3.0 Outlines)
         if ($("emOptBookmarks").checked && bookmarks.length > 0) {
           addBookmarksToPdf(outPdf, bookmarks);
         }
 
-        // Strictly unbranded metadata
+        // Zero app watermarks / clean metadata
         outPdf.setTitle("");
         outPdf.setAuthor("");
         outPdf.setSubject("");
@@ -1295,7 +1820,7 @@
         setTimeout(() => URL.revokeObjectURL(url), 5000);
 
         setStatus(
-          `Downloaded court_ready_filing.pdf (${formatSize(finalBytes.length)} · ${outPdf.getPageCount()} pages · ${bookmarks.length} bookmarks). Processed 100% locally on your device.`,
+          `Downloaded court_ready_filing.pdf (${formatSize(finalBytes.length)} · ${outPdf.getPageCount()} pages · ${bookmarks.length} bookmarks). Processed locally on your device.`,
           "ok"
         );
       } catch (err) {

@@ -25,7 +25,12 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from .ai_engine import ai_status, analyze_filing_bundle, transcribe_page_for_typed_copy
+from .ai_engine import (
+    ai_status,
+    analyze_filing_bundle,
+    detect_smart_bookmarks_from_images,
+    transcribe_page_for_typed_copy,
+)
 from .intern_tools import (
     convert_law_section,
     export_case_brief_docx,
@@ -244,6 +249,16 @@ class DiaryPdfRequest(BaseModel):
     chamber_name: str = ""
     period: str = ""
     entries: List[Dict[str, str]] = Field(default_factory=list)
+
+
+class SmartBookmarkPage(BaseModel):
+    pageNumber: int
+    imageBase64: str
+
+
+class SmartBookmarksRequest(BaseModel):
+    pages: List[SmartBookmarkPage] = Field(default_factory=list)
+    lastLabel: Optional[str] = None
 
 
 # -------------------- Health & Config Endpoints --------------------
@@ -888,6 +903,23 @@ async def api_diary_pdf(req: DiaryPdfRequest, background_tasks: BackgroundTasks)
     except Exception as exc:
         safe_rmtree(export_dir)
         raise HTTPException(status_code=500, detail=f"Internship diary export failed: {exc}")
+
+
+# -------------------- Smart Visual Auto-Bookmarking (Zero-Retention, RAM-Safe) --------------------
+
+@app.post("/api/smart-bookmarks", dependencies=[Depends(rate_limit_ai)])
+def api_smart_bookmarks(req: SmartBookmarksRequest) -> Dict[str, Any]:
+    """
+    Visually inspect a batch of small base64 JPEG thumbnails (up to 12 pages)
+    via Gemini 2.5 Flash Vision to detect new Indian court document boundaries.
+    Zero disk storage; strictly in-memory bytes passed to Gemini.
+    """
+    if not req.pages:
+        raise HTTPException(status_code=400, detail="No page thumbnails provided.")
+    if len(req.pages) > 12:
+        raise HTTPException(status_code=400, detail="Maximum 12 pages per batch. Please chunk requests.")
+    payload_pages = [{"pageNumber": p.pageNumber, "imageBase64": p.imageBase64} for p in req.pages]
+    return detect_smart_bookmarks_from_images(payload_pages, last_label=req.lastLabel)
 
 
 # -------------------- Static Frontend Hosting --------------------

@@ -12,6 +12,7 @@ Gracefully falls back without crashing when GEMINI_API_KEY is not configured.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -400,3 +401,138 @@ def transcribe_page_for_typed_copy(image_path: str, ocr_fallback: str = "") -> s
         return text or ocr_fallback.strip()
     except Exception:
         return ocr_fallback.strip()
+
+
+SMART_BOOKMARK_MAX_BYTES = 450 * 1024  # 450 KB cap per thumbnail
+
+
+def detect_smart_bookmarks_from_images(
+    pages: List[Dict[str, Any]],
+    last_label: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Visually inspect a batch of small base64 JPEG page thumbnails (8-12 pages)
+    using Gemini 2.5 Flash Vision to detect Indian court document boundaries.
+    Supports English, Hindi, bilingual stamps, and scanned court PDFs.
+    Returns ONLY pages where a NEW document/section starts (no continuation repeats).
+    """
+    prev_label = (last_label or "").strip()
+    if not pages:
+        return {"bookmarks": [], "ai_used": False, "lastLabel": prev_label, "notice": ""}
+
+    client = _get_client()
+    if client is None:
+        return {
+            "bookmarks": [],
+            "ai_used": False,
+            "lastLabel": prev_label,
+            "notice": "GEMINI_API_KEY not configured on server; visual AI scanning skipped for scanned pages.",
+        }
+
+    valid_page_nums = set()
+    contents: List[Any] = [
+        "You are an expert Indian Court Registry Clerk (Munshi) creating e-Filing 3.0 PDF Bookmarks.\n"
+        "Visually inspect the attached scanned court page images (English, Hindi, stamps, handwritten titles, photocopies).\n"
+        "For EACH page, decide whether it is the START of a NEW document/section or a continuation of the previous document.\n"
+        f"Previous batch ended on document label: {json.dumps(prev_label)}\n\n"
+        "Use crisp, standard Indian court labels when matched:\n"
+        "- Index\n"
+        "- Memo of Parties\n"
+        "- Synopsis / List of Dates\n"
+        "- DAR (Detailed Accident Report)\n"
+        "- FIR\n"
+        "- FAR (First Accident Report)\n"
+        "- Charge Sheet / Final Report\n"
+        "- MLC / Medical Record\n"
+        "- Post Mortem Report\n"
+        "- Legal Notice / Court Notice\n"
+        "- Vakalatnama\n"
+        "- Affidavit\n"
+        "- Plaint / Petition\n"
+        "- Written Statement / Reply\n"
+        "- Order Sheet / Judgment\n"
+        "- Bail Application\n"
+        "- Insurance / RC / DL / ID Proof\n"
+        "- Annexure (include number if visible, e.g. \"Annexure P-1\", \"Annexure A-2\")\n"
+        "If a clearly distinct official document starts with another title (e.g. Site Plan, Mechanical Inspection Report, Driving Licence, Salary Slip, Bank Statement), use that concise title.\n\n"
+        "CRITICAL RULES:\n"
+        "1. ONLY include a page in 'bookmarks' if a NEW document/section starts on that page.\n"
+        "2. Do NOT repeat the same document label on consecutive continuation pages (or if the first page continues the previous batch's lastLabel).\n"
+        "3. Return STRICT JSON ONLY (no markdown, no prose):\n"
+        '{"bookmarks": [{"pageNumber": 1, "title": "Index"}], "lastLabel": "Index"}\n'
+    ]
+
+    attached = 0
+    for entry in pages[:12]:
+        try:
+            pg_num = int(entry.get("pageNumber"))
+        except Exception:
+            continue
+        raw_b64 = str(entry.get("imageBase64") or "").strip()
+        if not raw_b64:
+            continue
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1].strip()
+        try:
+            img_bytes = base64.b64decode(raw_b64, validate=False)
+        except Exception:
+            continue
+        if not img_bytes or len(img_bytes) > SMART_BOOKMARK_MAX_BYTES:
+            continue
+
+        valid_page_nums.add(pg_num)
+        contents.append(f"PAGE {pg_num}:")
+        contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+        attached += 1
+
+    if attached == 0:
+        return {"bookmarks": [], "ai_used": False, "lastLabel": prev_label, "notice": "No valid thumbnail images in batch."}
+
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                temperature=0.05,
+                response_mime_type="application/json",
+            ),
+        )
+        data = _extract_json(response.text or "")
+        if not data:
+            return {"bookmarks": [], "ai_used": True, "lastLabel": prev_label, "notice": "Could not parse AI response for batch."}
+
+        raw_bms = data.get("bookmarks") or []
+        cleaned: List[Dict[str, Any]] = []
+        running_label = prev_label
+        # Sort by pageNumber so consecutive dedup is deterministic
+        sortable = []
+        for bm in raw_bms:
+            try:
+                pn = int(bm.get("pageNumber"))
+                title = " ".join(str(bm.get("title") or "").split()).strip()[:90]
+                if pn in valid_page_nums and title:
+                    sortable.append((pn, title))
+            except Exception:
+                continue
+        sortable.sort(key=lambda x: x[0])
+
+        for pn, title in sortable:
+            if running_label and title.lower() == running_label.lower():
+                continue
+            cleaned.append({"pageNumber": pn, "title": title})
+            running_label = title
+
+        final_last = str(data.get("lastLabel") or running_label or prev_label).strip()[:90]
+        return {
+            "bookmarks": cleaned,
+            "ai_used": True,
+            "lastLabel": final_last,
+            "notice": "",
+        }
+    except Exception as exc:
+        return {
+            "bookmarks": [],
+            "ai_used": False,
+            "lastLabel": prev_label,
+            "notice": f"AI visual scan failed for this batch ({exc.__class__.__name__}).",
+        }
