@@ -494,6 +494,9 @@
       if (data.engine === "gemini_grounded") {
         metaBar.innerHTML = `Engine: <code>Gemini 2.5 Flash + Google Search Grounding</code>`;
         metaBar.classList.remove("hidden");
+      } else if (data.engine === "gemini_knowledge") {
+        metaBar.innerHTML = `Engine: <code>Gemini 2.5 Flash</code>`;
+        metaBar.classList.remove("hidden");
       } else if (data.engine === "local_library") {
         metaBar.innerHTML = `Engine: <code>Curated Landmark Library</code>`;
         metaBar.classList.remove("hidden");

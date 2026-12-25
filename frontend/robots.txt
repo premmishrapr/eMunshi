@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://emunshi-in.web.app/sitemap.xml

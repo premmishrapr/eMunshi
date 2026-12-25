@@ -622,14 +622,42 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+def _parse_gemini_results(raw_text: str, max_results: int) -> List[Dict[str, Any]]:
+    data = _extract_json_object(raw_text)
+    if not data or not isinstance(data.get("results"), list):
+        return []
+    cleaned: List[Dict[str, Any]] = []
+    for item in data["results"][:max_results]:
+        if not isinstance(item, dict) or not item.get("title"):
+            continue
+        kp = item.get("key_points") or []
+        if isinstance(kp, str):
+            kp = [kp]
+        cleaned.append(
+            {
+                "title": str(item.get("title")).strip(),
+                "court": str(item.get("court") or "Indian Court").strip(),
+                "year": str(item.get("year") or "").strip(),
+                "citation": str(item.get("citation") or "Verify official reporter").strip(),
+                "ratio": str(item.get("ratio") or "").strip(),
+                "key_points": [str(x).strip() for x in kp if str(x).strip()][:5],
+            }
+        )
+    return cleaned
+
+
+def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tuple[Optional[List[Dict[str, Any]]], str, str]:
     """
-    Use Gemini 2.5 Flash with Google Search Grounding to find real Indian judgments.
-    Returns (results_or_None, error_reason).
+    Two-tier Gemini 2.5 Flash judgment lookup:
+      1. Try Google Search Grounding first (returns engine='gemini_grounded').
+      2. If Search Grounding fails (e.g., ClientError/quota on free API keys),
+         fall back cleanly to strict anti-hallucination gemini-2.5-flash JSON mode
+         (returns engine='gemini_knowledge').
+    Returns (results_or_None, engine, error_reason).
     """
     client = _get_gemini_client()
     if client is None:
-        return None, "missing_api_key"
+        return None, "", "missing_api_key"
 
     mode_desc = (
         "The advocate is searching by exact judgment name or citation."
@@ -637,11 +665,13 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tupl
         else "The advocate is searching by case facts / legal issue."
     )
 
-    prompt = (
+    base_prompt = (
         f"You are an expert Indian legal research assistant. {mode_desc}\n"
         f"Query: {query}\n\n"
-        f"Use Google Search to verify and return up to {max_results} REAL, landmark Indian Supreme Court "
-        "or High Court judgments strictly relevant to this query. NEVER fabricate case names or citations.\n"
+        f"Return up to {max_results} REAL, well-established Indian Supreme Court or High Court judgments "
+        "strictly relevant to this query. NEVER fabricate case names, years, or citations. "
+        "If unsure of an exact reporter citation, write 'Verify official reporter'. "
+        "If you cannot identify real matching judgments, return {\"results\": []}.\n"
         "Return STRICT JSON ONLY (no markdown, no extra prose) in this schema:\n"
         "{\n"
         '  "results": [\n'
@@ -658,6 +688,8 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tupl
         "Do NOT include indiankanoon.org links or fabricated URLs."
     )
 
+    grounded_err = ""
+    # Tier 1: Gemini 2.5 Flash + Google Search Grounding
     try:
         config = types.GenerateContentConfig(
             temperature=0.1,
@@ -665,41 +697,40 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tupl
         )
         response = client.models.generate_content(
             model=MODEL_NAME,
-            contents=prompt,
+            contents=base_prompt,
             config=config,
         )
         raw_text = response.text or ""
         if not raw_text and getattr(response, "candidates", None):
             parts = response.candidates[0].content.parts or []
             raw_text = "\n".join(getattr(p, "text", "") for p in parts if getattr(p, "text", ""))
-        data = _extract_json_object(raw_text)
-        if not data or not isinstance(data.get("results"), list):
-            logger.warning("Gemini grounded judgment search returned unparseable output.")
-            return None, "invalid_json"
-
-        cleaned: List[Dict[str, Any]] = []
-        for item in data["results"][:max_results]:
-            if not isinstance(item, dict) or not item.get("title"):
-                continue
-            kp = item.get("key_points") or []
-            if isinstance(kp, str):
-                kp = [kp]
-            cleaned.append(
-                {
-                    "title": str(item.get("title")).strip(),
-                    "court": str(item.get("court") or "Indian Court").strip(),
-                    "year": str(item.get("year") or "").strip(),
-                    "citation": str(item.get("citation") or "Verify official reporter").strip(),
-                    "ratio": str(item.get("ratio") or "").strip(),
-                    "key_points": [str(x).strip() for x in kp if str(x).strip()][:5],
-                }
-            )
-        if not cleaned:
-            return None, "empty_results"
-        return cleaned, ""
+        cleaned = _parse_gemini_results(raw_text, max_results)
+        if cleaned:
+            return cleaned, "gemini_grounded", ""
+        grounded_err = "empty_or_invalid_grounded_json"
     except Exception as exc:
-        logger.warning("Gemini grounded judgment search failed: %s", exc.__class__.__name__)
-        return None, exc.__class__.__name__
+        grounded_err = exc.__class__.__name__
+        logger.warning("Gemini grounded search unavailable (%s); trying standard Gemini 2.5 Flash.", grounded_err)
+
+    # Tier 2: Standard Gemini 2.5 Flash JSON mode (works cleanly on free tier keys!)
+    try:
+        config2 = types.GenerateContentConfig(
+            temperature=0.05,
+            response_mime_type="application/json",
+        )
+        response2 = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=base_prompt,
+            config=config2,
+        )
+        raw_text2 = response2.text or ""
+        cleaned2 = _parse_gemini_results(raw_text2, max_results)
+        if cleaned2:
+            return cleaned2, "gemini_knowledge", ""
+        return None, "", "empty_results"
+    except Exception as exc:
+        logger.warning("Standard Gemini judgment lookup failed: %s", exc.__class__.__name__)
+        return None, "", exc.__class__.__name__ or grounded_err
 
 
 def _strip_internal_fields(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -763,8 +794,9 @@ def _search_local_library(query: str, mode: str, max_results: int = 6) -> List[D
 def search_judgments(query: str, mode: str = "facts", max_results: int = 6) -> Dict[str, Any]:
     """
     Search Indian Supreme Court & High Court judgments.
-    1. Tries Gemini 2.5 Flash + Google Search Grounding when GEMINI_API_KEY is set.
-    2. Seamlessly falls back to the built-in curated landmark library with clean metadata.
+    1. Gemini 2.5 Flash + Google Search Grounding (if available on key).
+    2. Standard Gemini 2.5 Flash JSON mode (strict anti-hallucination prompt).
+    3. Curated 32-case Supreme Court library fallback.
     """
     cleaned_q = " ".join((query or "").split()).strip()
     if not cleaned_q:
@@ -775,26 +807,29 @@ def search_judgments(query: str, mode: str = "facts", max_results: int = 6) -> D
             "notice": "Please enter case facts, a legal section, or a judgment name.",
         }
 
-    # Try Gemini 2.5 Flash + Google Search Grounding first
-    grounded, reason = _search_gemini_grounded(cleaned_q, mode=mode, max_results=min(max_results, 5))
-    if grounded:
+    ai_results, engine, reason = _search_gemini_grounded(cleaned_q, mode=mode, max_results=min(max_results, 5))
+    if ai_results:
+        notice = (
+            ""
+            if engine == "gemini_grounded"
+            else "Live Google Search Grounding is unavailable on the current API tier; results generated via Gemini 2.5 Flash — verify citations against official court records."
+        )
         return {
-            "results": grounded,
-            "engine": "gemini_grounded",
+            "results": ai_results,
+            "engine": engine,
             "ai_used": True,
-            "notice": "",
+            "notice": notice,
         }
 
-    # Smart Local Curated Library Fallback
     local_matches = _search_local_library(cleaned_q, mode=mode, max_results=max_results)
     if reason == "missing_api_key":
         fallback_note = (
             "Showing curated landmark Supreme Court precedents "
-            "(configure GEMINI_API_KEY in backend/.env for live Google Search Grounding)."
+            "(configure GEMINI_API_KEY in backend/.env for AI search)."
         )
     else:
         fallback_note = (
-            f"Live Google Search Grounding unavailable right now ({reason}) — "
+            f"Live AI search unavailable right now ({reason}) — "
             "showing curated landmark Supreme Court precedents instead."
         )
 
