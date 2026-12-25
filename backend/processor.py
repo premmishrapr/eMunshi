@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
+from .pdf_fonts import estimate_block_height, insert_rich_text
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -684,12 +685,11 @@ def insert_vector_court_index_pages(
         for cx in (col_part, col_annex, col_pg):
             page.draw_line((cx, cur_y), (cx, cur_y + row_h), color=line_color, width=0.5)
 
-        text_y = cur_y + 16.5
-        page.insert_text((col_sr + 10, text_y), f"{idx}.", fontname="tiro", fontsize=12.0, color=black)
-        for li, line in enumerate(wrapped):
-            page.insert_text((col_part + 8, text_y + li * line_height), line, fontname="tiro", fontsize=12.0, color=black)
-        page.insert_text((col_annex + 8, text_y), annex[:12], fontname="tiro", fontsize=11.5, color=black)
-        page.insert_text((col_pg + 8, text_y), pg_range[:12], fontname="tiro", fontsize=12.0, color=black)
+        text_y = cur_y + 6.0
+        insert_rich_text(page, fitz.Rect(col_sr + 6, text_y, col_part - 4, cur_y + row_h - 4), f"{idx}.", fontsize=11.5)
+        insert_rich_text(page, fitz.Rect(col_part + 6, text_y, col_annex - 6, cur_y + row_h - 4), desc, fontsize=11.5)
+        insert_rich_text(page, fitz.Rect(col_annex + 6, text_y, col_pg - 4, cur_y + row_h - 4), annex[:12], fontsize=11.0)
+        insert_rich_text(page, fitz.Rect(col_pg + 6, text_y, col_end - 4, cur_y + row_h - 4), pg_range[:12], fontsize=11.5)
 
         cur_y += row_h
 

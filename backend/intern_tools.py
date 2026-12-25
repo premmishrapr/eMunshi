@@ -14,13 +14,18 @@ caller-managed isolated temp directories for instant zero-retention deletion.
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 from dotenv import load_dotenv
+
+from .pdf_fonts import estimate_block_height, finalize_unicode_pdf, insert_rich_text
+
+VALID_DRAFT_TYPES = {"exemption", "adjournment", "vakalatnama", "ni138", "affidavit", "rti"}
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 load_dotenv()
@@ -84,18 +89,28 @@ def _extract_json(raw: str) -> Optional[Dict[str, Any]]:
 
 
 def extract_text_from_file(file_path: str, filename: str) -> str:
-    """Extract readable plain text from PDF, DOCX, or TXT files."""
+    """Extract readable plain text from PDF, DOCX, or TXT files. Raises ValueError on corrupt files."""
     ext = os.path.splitext(filename.lower())[1]
     if ext == ".pdf":
-        doc = fitz.open(file_path)
         try:
+            doc = fitz.open(file_path)
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted PDF file: {filename}") from exc
+        try:
+            if doc.is_encrypted and not doc.authenticate(""):
+                raise ValueError(f"Encrypted PDF cannot be read: {filename}")
             chunks = [doc[i].get_text("text") for i in range(min(len(doc), 60))]
             return "\n".join(chunks).strip()
         finally:
             doc.close()
-    if ext == ".docx" and HAS_DOCX:
-        d = Document(file_path)
-        return "\n".join(p.text for p in d.paragraphs).strip()
+    if ext == ".docx":
+        if not HAS_DOCX:
+            raise ValueError("DOCX reader is not installed on the server.")
+        try:
+            d = Document(file_path)
+            return "\n".join(p.text for p in d.paragraphs).strip()
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted DOCX file: {filename}") from exc
     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
         return f.read().strip()
 
@@ -269,25 +284,25 @@ def export_case_brief_docx(brief: Dict[str, Any], out_path: str) -> str:
 def export_case_brief_pdf(brief: Dict[str, Any], out_path: str) -> str:
     doc = fitz.open()
     try:
-        ml, mr, mt, mb = 58.0, 52.0, 58.0, 54.0
+        ml, mr, mt, mb = 58.0, 52.0, 58.0, 56.0
         cw = A4_WIDTH_PT - ml - mr
         page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
         y = mt
 
-        def _check(need: float = 20.0) -> None:
+        def _check(need: float = 24.0) -> None:
             nonlocal page, y
             if y + need > A4_HEIGHT_PT - mb:
                 page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
                 y = mt
 
-        hdr = "CASE BRIEF"
-        page.insert_text(((A4_WIDTH_PT - fitz.get_text_length(hdr, "tibo", 14)) / 2, y), hdr, fontname="tibo", fontsize=14, color=(0, 0, 0))
-        y += 20
-        for ln in _wrap_fitz(brief.get("title_citation") or "", cw, 12.5, "tibo"):
-            page.insert_text(((A4_WIDTH_PT - fitz.get_text_length(ln, "tibo", 12.5)) / 2, y), ln, fontname="tibo", fontsize=12.5, color=(0, 0, 0))
-            y += 17
-        page.draw_line((ml, y + 3), (A4_WIDTH_PT - mr, y + 3), color=(0, 0, 0), width=0.9)
-        y += 22
+        insert_rich_text(page, fitz.Rect(ml, y, ml + cw, y + 24), "CASE BRIEF", fontsize=14, bold=True, align="center")
+        y += 24
+        tc = str(brief.get("title_citation") or "")
+        tch = estimate_block_height(tc, cw, fontsize=12.5, line_height=1.35) + 4
+        insert_rich_text(page, fitz.Rect(ml, y, ml + cw, y + tch), tc, fontsize=12.5, bold=True, align="center", line_height=1.35)
+        y += tch + 4
+        page.draw_line((ml, y), (A4_WIDTH_PT - mr, y), color=(0, 0, 0), width=0.9)
+        y += 18
 
         sections = [
             ("1. Material Facts", brief.get("facts", "")),
@@ -298,18 +313,16 @@ def export_case_brief_pdf(brief: Dict[str, Any], out_path: str) -> str:
             ("6. Held / Final Order", brief.get("held", "")),
         ]
         for heading, body in sections:
-            _check(34)
-            page.insert_text((ml, y), heading, fontname="tibo", fontsize=12, color=(0, 0, 0))
-            y += 17
-            for ln in _wrap_fitz(str(body or "—"), cw, 11.5, "tiro"):
-                _check(18)
-                page.insert_text((ml, y), ln, fontname="tiro", fontsize=11.5, color=(0, 0, 0))
-                y += 15.5
-            y += 12
+            body_txt = str(body or "—")
+            bh = estimate_block_height(body_txt, cw, fontsize=11.5, line_height=1.4) + 6
+            _check(24 + min(bh, 60))
+            insert_rich_text(page, fitz.Rect(ml, y, ml + cw, y + 20), heading, fontsize=12, bold=True)
+            y += 20
+            _check(bh)
+            insert_rich_text(page, fitz.Rect(ml, y, ml + cw, y + bh), body_txt, fontsize=11.5, align="justify", line_height=1.4)
+            y += bh + 10
 
-        doc.set_metadata({"title": "", "author": "", "subject": "", "creator": "", "producer": ""})
-        doc.save(out_path, garbage=4, deflate=True)
-        return out_path
+        return finalize_unicode_pdf(doc, out_path)
     finally:
         doc.close()
 
@@ -433,28 +446,62 @@ LAW_CONVERSION_TABLE: List[Dict[str, str]] = [
 ]
 
 
+def _extract_code_numbers(text: str) -> List[str]:
+    """Return normalized numeric section tokens like '420', '498a', '65b', '318'."""
+    return [t.lower() for t in re.findall(r"\b(\d+[a-z]?)\b", text or "", re.IGNORECASE)]
+
+
 def convert_law_section(query: str) -> Dict[str, Any]:
     q = (query or "").strip()
     if not q:
         return {"results": LAW_CONVERSION_TABLE[:10], "engine": "local_table", "ai_used": False}
 
     ql = q.lower()
+    code_words = {"ipc", "bns", "crpc", "bnss", "iea", "bsa", "sec", "section", "s", "u"}
     tokens = [t for t in re.findall(r"[a-z0-9]+", ql) if t]
+    num_tokens = _extract_code_numbers(ql)
+    query_codes = [t for t in tokens if t in {"ipc", "bns", "crpc", "bnss", "iea", "bsa"}]
+    topic_tokens = [t for t in tokens if t not in code_words and t not in num_tokens]
+
     scored: List[Tuple[int, Dict[str, str]]] = []
     for row in LAW_CONVERSION_TABLE:
-        hay = f"{row['old']} {row['new']} {row['topic']} {row['change']}".lower()
+        old_l = row["old"].lower()
+        new_l = row["new"].lower()
+        topic_l = row["topic"].lower()
+        change_l = row["change"].lower()
+        row_nums = set(_extract_code_numbers(f"{old_l} {new_l}"))
+
+        # CRITICAL FIX: if user queried a specific section number (e.g. "9999 IPC"),
+        # require that section number to actually exist in the row — never return random IPC rows!
+        if num_tokens:
+            if not any(nt in row_nums for nt in num_tokens):
+                continue
+
         score = 0
-        if ql in row["old"].lower() or ql in row["new"].lower():
-            score += 20
-        for tok in tokens:
-            if tok in row["old"].lower() or tok in row["new"].lower():
-                score += 8
-            elif tok in row["topic"].lower():
-                score += 4
-            elif tok in hay:
-                score += 1
+        if ql in old_l or ql in new_l:
+            score += 30
+
+        # Boost exact code+number match (e.g. "420 IPC", "438 CrPC", "65B IEA")
+        for nt in num_tokens:
+            if nt in _extract_code_numbers(old_l) or nt in _extract_code_numbers(new_l):
+                score += 18
+        for cw in query_codes:
+            if cw in old_l or cw in new_l:
+                score += 6
+
+        for tok in topic_tokens:
+            if tok in topic_l:
+                score += 10
+            elif tok in change_l:
+                score += 3
+
+        # Practical advocate ranking boost: plain "318 BNS" or "cheating" prefers 318(4) BNS ↔ 420 IPC
+        if ("318" in num_tokens or "cheating" in topic_tokens) and "420 ipc" in old_l:
+            score += 3
+
         if score > 0:
             scored.append((score, row))
+
     scored.sort(key=lambda x: x[0], reverse=True)
     if scored:
         return {
@@ -463,7 +510,7 @@ def convert_law_section(query: str) -> Dict[str, Any]:
             "ai_used": False,
         }
 
-    # Gemini fallback for uncommon sections
+    # Gemini fallback for uncommon or newly searched sections
     client = _get_gemini_client()
     if client is not None:
         try:
@@ -472,6 +519,7 @@ def convert_law_section(query: str) -> Dict[str, Any]:
                 "New Codes (BNS/BNSS/BSA). Return STRICT JSON ONLY:\n"
                 '{"results": [{"old": "Section X IPC/CrPC/IEA", "new": "Section Y BNS/BNSS/BSA", '
                 '"topic": "Title", "change": "1-sentence key change"}]}\n'
+                "If the section does not exist in IPC/CrPC/IEA/BNS/BNSS/BSA, return {\"results\": []}.\n"
                 f"Query: {q}"
             )
             resp = client.models.generate_content(
@@ -489,11 +537,39 @@ def convert_law_section(query: str) -> Dict[str, Any]:
         "results": [],
         "engine": "local_table",
         "ai_used": False,
-        "notice": "Section not found in built-in 100+ mapping table. Try e.g. '420 IPC', '438 CrPC', '65B IEA', or '318 BNS'.",
+        "notice": "Section not found in built-in 110-section mapping table. Try e.g. '420 IPC', '438 CrPC', '65B IEA', or '318 BNS'.",
     }
 
 
 # ==================== TOOL 3: LIST OF DATES & EVENTS (SYNOPSIS) MAKER ====================
+
+def _parse_date_sort_key(date_str: str) -> Tuple[int, int, int]:
+    """Parse common Indian date formats into (YYYY, MM, DD) for chronological sorting."""
+    s = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", str(date_str or "").strip(), flags=re.IGNORECASE)
+    s = s.replace(",", " ").strip()
+    fmts = (
+        "%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y",
+        "%d.%m.%y", "%d/%m/%y", "%d-%m-%y",
+        "%Y-%m-%d", "%Y/%m/%d",
+        "%d %b %Y", "%d %B %Y",
+    )
+    for fmt in fmts:
+        try:
+            dt = datetime.strptime(" ".join(s.split()), fmt)
+            return (dt.year, dt.month, dt.day)
+        except ValueError:
+            continue
+    return (9999, 12, 31)
+
+
+def _sort_events_chronologically(events: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    return [
+        ev for _, ev in sorted(
+            enumerate(events),
+            key=lambda pair: (_parse_date_sort_key(pair[1].get("date", "")), pair[0]),
+        )
+    ]
+
 
 def extract_list_of_dates(raw_text: str) -> Dict[str, Any]:
     text = (raw_text or "").strip()
@@ -522,11 +598,11 @@ def extract_list_of_dates(raw_text: str) -> Dict[str, Any]:
                     if isinstance(e, dict) and e.get("date") and e.get("event")
                 ]
                 if events:
-                    return {"events": events[:40], "ai_used": True}
+                    return {"events": _sort_events_chronologically(events[:40]), "ai_used": True}
         except Exception:
             pass
 
-    # Regex fallback for common Indian legal date formats
+    # Regex fallback for common Indian legal date formats (sorted chronologically)
     date_pat = re.compile(
         r"\b(\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+\d{4})\b",
         re.IGNORECASE,
@@ -544,7 +620,7 @@ def extract_list_of_dates(raw_text: str) -> Dict[str, Any]:
                 events.append({"date": dt, "event": clean_line[:220]})
         if len(events) >= 35:
             break
-    return {"events": events, "ai_used": False}
+    return {"events": _sort_events_chronologically(events), "ai_used": False}
 
 
 def export_list_of_dates_docx(events: List[Dict[str, str]], title: str, out_path: str) -> str:
@@ -583,49 +659,44 @@ def export_list_of_dates_pdf(events: List[Dict[str, str]], title: str, out_path:
     doc = fitz.open()
     try:
         ml, mr, mt, mb = 50.0, 46.0, 56.0, 56.0
-        col_mid = ml + 108.0
+        col_mid = ml + 110.0
         col_end = A4_WIDTH_PT - mr
         page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
         y = mt
 
         def _header() -> None:
             nonlocal y
-            t = "LIST OF DATES AND EVENTS"
-            page.insert_text(((A4_WIDTH_PT - fitz.get_text_length(t, "tibo", 14)) / 2, y), t, fontname="tibo", fontsize=14, color=(0, 0, 0))
-            y += 20
+            insert_rich_text(page, fitz.Rect(ml, y, col_end, y + 24), "LIST OF DATES AND EVENTS", fontsize=14, bold=True, align="center")
+            y += 24
             if title:
-                for ln in _wrap_fitz(title.upper(), col_end - ml, 11.5, "tibo"):
-                    page.insert_text(((A4_WIDTH_PT - fitz.get_text_length(ln, "tibo", 11.5)) / 2, y), ln, fontname="tibo", fontsize=11.5, color=(0, 0, 0))
-                    y += 15
-            y += 8
+                th = estimate_block_height(title.upper(), col_end - ml, fontsize=11.5, line_height=1.3) + 2
+                insert_rich_text(page, fitz.Rect(ml, y, col_end, y + th), title.upper(), fontsize=11.5, bold=True, align="center")
+                y += th + 4
+            y += 6
             page.draw_rect(fitz.Rect(ml, y, col_end, y + 26), color=(0.1, 0.1, 0.1), fill=(0.95, 0.95, 0.95), width=0.8)
             page.draw_line((col_mid, y), (col_mid, y + 26), color=(0.1, 0.1, 0.1), width=0.7)
-            page.insert_text((ml + 8, y + 17), "DATE", fontname="tibo", fontsize=11.5, color=(0, 0, 0))
-            page.insert_text((col_mid + 8, y + 17), "EVENT / PARTICULARS", fontname="tibo", fontsize=11.5, color=(0, 0, 0))
+            insert_rich_text(page, fitz.Rect(ml + 6, y + 5, col_mid - 4, y + 24), "DATE", fontsize=11.0, bold=True)
+            insert_rich_text(page, fitz.Rect(col_mid + 8, y + 5, col_end - 4, y + 24), "EVENT / PARTICULARS", fontsize=11.0, bold=True)
             y += 26
 
         _header()
         for ev in events:
             dt = str(ev.get("date") or "")
             desc = str(ev.get("event") or "")
-            d_lines = _wrap_fitz(dt, (col_mid - ml) - 12, 11, "tibo") or [""]
-            e_lines = _wrap_fitz(desc, (col_end - col_mid) - 14, 11, "tiro") or [""]
-            rh = max(24.0, max(len(d_lines), len(e_lines)) * 14.5 + 10.0)
+            dh = estimate_block_height(dt, (col_mid - ml) - 12, fontsize=10.5, line_height=1.3)
+            eh = estimate_block_height(desc, (col_end - col_mid) - 16, fontsize=10.5, line_height=1.32)
+            rh = max(26.0, max(dh, eh) + 10.0)
             if y + rh > A4_HEIGHT_PT - mb:
                 page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
                 y = mt
                 _header()
             page.draw_rect(fitz.Rect(ml, y, col_end, y + rh), color=(0.2, 0.2, 0.2), width=0.5)
             page.draw_line((col_mid, y), (col_mid, y + rh), color=(0.2, 0.2, 0.2), width=0.5)
-            for i, ln in enumerate(d_lines):
-                page.insert_text((ml + 7, y + 15 + i * 14.5), ln, fontname="tibo", fontsize=11, color=(0, 0, 0))
-            for i, ln in enumerate(e_lines):
-                page.insert_text((col_mid + 8, y + 15 + i * 14.5), ln, fontname="tiro", fontsize=11, color=(0, 0, 0))
+            insert_rich_text(page, fitz.Rect(ml + 6, y + 5, col_mid - 4, y + rh - 3), dt, fontsize=10.5, bold=True)
+            insert_rich_text(page, fitz.Rect(col_mid + 8, y + 5, col_end - 6, y + rh - 3), desc, fontsize=10.5)
             y += rh
 
-        doc.set_metadata({"title": "", "author": "", "subject": "", "creator": "", "producer": ""})
-        doc.save(out_path, garbage=4, deflate=True)
-        return out_path
+        return finalize_unicode_pdf(doc, out_path)
     finally:
         doc.close()
 
@@ -642,6 +713,8 @@ def generate_intern_draft_docx(
     advocate_name: str,
     out_path: str,
 ) -> str:
+    if draft_type not in VALID_DRAFT_TYPES:
+        raise ValueError(f"Unsupported draft_type '{draft_type}'. Allowed: {', '.join(sorted(VALID_DRAFT_TYPES))}.")
     doc = Document()
     _configure_court_docx(doc, line_spacing=1.5, margin_in=1.0)
 
@@ -768,24 +841,48 @@ def format_memorial_docx(raw_text: str, title: str, out_path: str) -> str:
     footer_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _add_page_number_field(footer_p)
 
-    # Detect headings for Table of Contents
+    # Detect real headings (ignore short acronyms like FIR, DAR, SCC, IPC)
     lines = [ln.rstrip() for ln in (raw_text or "").splitlines()]
-    headings: List[str] = []
+    acronym_blacklist = {"FIR", "DAR", "FAR", "MLC", "SCC", "AIR", "IPC", "BNS", "CRPC", "BNSS", "IEA", "BSA", "RTI", "MACT", "NCLT", "PIL", "HC", "SC"}
+    headings: List[Tuple[str, int]] = []  # (heading, estimated_page_number)
     structured: List[Tuple[str, str]] = []  # ("heading"|"body", text)
+    est_page = 2  # Cover + TOC occupy page 1
+    est_lines_on_page = 0
+    lines_per_page = 31
+
+    section_re = re.compile(
+        r"^(?:\d+\.|[IVX]+\.|PART\s+[A-Z0-9]+|ISSUE\s+\d+|CHAPTER\s+\d+|SECTION\s+\d+|PRAYER|STATEMENT OF|SUMMARY OF|ARGUMENTS|INDEX|INTRODUCTION|CONCLUSION|JURISDICTION|TABLE OF)\b",
+        re.IGNORECASE,
+    )
 
     for ln in lines:
         clean = " ".join(ln.split()).strip()
         if not clean:
             continue
-        is_heading = (
-            (len(clean) <= 70 and clean.isupper() and any(c.isalpha() for c in clean))
-            or bool(re.match(r"^(?:\d+\.|[IVX]+\.|PART\s+[A-Z0-9]+|ISSUE\s+\d+|CHAPTER\s+\d+|SECTION\s+\d+|PRAYER|STATEMENT OF|SUMMARY OF|ARGUMENTS|INDEX)\b", clean, re.IGNORECASE)) and len(clean) <= 75
+        upper_clean = clean.upper().strip(" .:-")
+        words = clean.split()
+        is_all_caps_heading = (
+            len(clean) >= 6
+            and len(clean) <= 72
+            and clean.isupper()
+            and any(c.isalpha() for c in clean)
+            and upper_clean not in acronym_blacklist
+            and (len(words) >= 2 or len(upper_clean) >= 6)
         )
-        if is_heading:
-            headings.append(clean)
+        is_prefix_heading = bool(section_re.match(clean)) and len(clean) <= 78
+        if is_all_caps_heading or is_prefix_heading:
+            if est_lines_on_page >= lines_per_page - 3:
+                est_page += 1
+                est_lines_on_page = 0
+            headings.append((clean, est_page))
             structured.append(("heading", clean))
+            est_lines_on_page += 3
         else:
             structured.append(("body", clean))
+            est_lines_on_page += max(1, (len(clean) + 78) // 79) + 1
+            while est_lines_on_page > lines_per_page:
+                est_page += 1
+                est_lines_on_page -= lines_per_page
 
     # Cover / Title heading
     cover = doc.add_paragraph()
@@ -794,7 +891,7 @@ def format_memorial_docx(raw_text: str, title: str, out_path: str) -> str:
     cover.paragraph_format.space_after = Pt(18)
     _set_run_tnr(cover.add_run((title or "MOOT MEMORIAL / PRACTICAL FILE").upper()), 15, bold=True)
 
-    # Auto-generated Table of Contents Page
+    # Auto-generated Table of Contents Page (with Page No. column)
     toc_h = doc.add_paragraph()
     toc_h.alignment = WD_ALIGN_PARAGRAPH.CENTER
     toc_h.paragraph_format.space_after = Pt(12)
@@ -803,14 +900,22 @@ def format_memorial_docx(raw_text: str, title: str, out_path: str) -> str:
     r_toc.underline = True
 
     if headings:
-        tbl = doc.add_table(rows=1, cols=2)
+        tbl = doc.add_table(rows=1, cols=3)
         tbl.style = "Table Grid"
-        _set_run_tnr(tbl.rows[0].cells[0].paragraphs[0].add_run("S.No."), 12, bold=True)
-        _set_run_tnr(tbl.rows[0].cells[1].paragraphs[0].add_run("HEADING / SECTION"), 12, bold=True)
-        for idx, htxt in enumerate(headings[:40], start=1):
+        _set_run_tnr(tbl.rows[0].cells[0].paragraphs[0].add_run("S.No."), 11.5, bold=True)
+        _set_run_tnr(tbl.rows[0].cells[1].paragraphs[0].add_run("HEADING / SECTION"), 11.5, bold=True)
+        _set_run_tnr(tbl.rows[0].cells[2].paragraphs[0].add_run("PAGE"), 11.5, bold=True)
+        tbl.rows[0].cells[0].width = Inches(0.7)
+        tbl.rows[0].cells[1].width = Inches(4.8)
+        tbl.rows[0].cells[2].width = Inches(0.9)
+        for idx, (htxt, pg_no) in enumerate(headings[:40], start=1):
             row = tbl.add_row().cells
             _set_run_tnr(row[0].paragraphs[0].add_run(f"{idx}."), 11.5)
             _set_run_tnr(row[1].paragraphs[0].add_run(htxt), 11.5)
+            _set_run_tnr(row[2].paragraphs[0].add_run(str(pg_no)), 11.5)
+        p_hint = doc.add_paragraph()
+        p_hint.paragraph_format.space_before = Pt(8)
+        _set_run_tnr(p_hint.add_run("Note: Page numbers are estimated for A4 Times New Roman 12pt (1.5 spacing); verify after editing in Word."), 9.5, italic=True)
     else:
         p_note = doc.add_paragraph()
         _set_run_tnr(p_note.add_run("No uppercase/numbered headings detected. Body content follows on the next page."), 11.5, italic=True)
@@ -862,16 +967,14 @@ def export_internship_diary_pdf(
             page.draw_rect(fitz.Rect(col_date, y, col_end, y + rh), color=(0.1, 0.1, 0.1), fill=(0.95, 0.95, 0.95), width=0.8)
             for cx in (col_court, col_case, col_learn):
                 page.draw_line((cx, y), (cx, y + rh), color=(0.1, 0.1, 0.1), width=0.7)
-            ty = y + 17.0
-            page.insert_text((col_date + 6, ty), "DATE", fontname="tibo", fontsize=10.0, color=(0, 0, 0))
-            page.insert_text((col_court + 6, ty), "COURT / BENCH", fontname="tibo", fontsize=10.0, color=(0, 0, 0))
-            page.insert_text((col_case + 6, ty), "CASE NO. & PARTIES", fontname="tibo", fontsize=10.0, color=(0, 0, 0))
-            page.insert_text((col_learn + 6, ty), "KEY LEARNING / OBSERVATION", fontname="tibo", fontsize=10.0, color=(0, 0, 0))
+            insert_rich_text(page, fitz.Rect(col_date + 5, y + 6, col_court - 3, y + 23), "DATE", fontsize=9.5, bold=True)
+            insert_rich_text(page, fitz.Rect(col_court + 5, y + 6, col_case - 3, y + 23), "COURT / BENCH", fontsize=9.5, bold=True)
+            insert_rich_text(page, fitz.Rect(col_case + 5, y + 6, col_learn - 3, y + 23), "CASE NO. & PARTIES", fontsize=9.5, bold=True)
+            insert_rich_text(page, fitz.Rect(col_learn + 5, y + 6, col_end - 3, y + 23), "KEY LEARNING / OBSERVATION", fontsize=9.5, bold=True)
             y += rh
 
-        hdr = "INTERNSHIP DIARY"
-        page.insert_text(((A4_WIDTH_PT - fitz.get_text_length(hdr, "tibo", 14)) / 2, y), hdr, fontname="tibo", fontsize=14, color=(0, 0, 0))
-        y += 22
+        insert_rich_text(page, fitz.Rect(ml, y, col_end, y + 24), "INTERNSHIP DIARY", fontsize=14, bold=True, align="center")
+        y += 28
         meta_lines = [
             f"Name of Intern: {student_name or '_____________________'}",
             f"Law College / University: {college or '_____________________'}",
@@ -879,18 +982,21 @@ def export_internship_diary_pdf(
             f"Internship Period: {period or '_____________________'}",
         ]
         for ml_txt in meta_lines:
-            page.insert_text((ml, y), ml_txt, fontname="tiro", fontsize=11, color=(0, 0, 0))
-            y += 15.5
+            insert_rich_text(page, fitz.Rect(ml, y, col_end, y + 18), ml_txt, fontsize=10.5)
+            y += 17.5
         y += 8
         _draw_table_header()
 
         for ent in entries:
-            l1 = _wrap_fitz(ent.get("date", ""), (col_court - col_date) - 10, 9.5, "tibo") or [""]
-            l2 = _wrap_fitz(ent.get("court", ""), (col_case - col_court) - 10, 9.5, "tiro") or [""]
-            l3 = _wrap_fitz(ent.get("case_title", ""), (col_learn - col_case) - 10, 9.5, "tiro") or [""]
-            l4 = _wrap_fitz(ent.get("learning", ""), (col_end - col_learn) - 10, 9.5, "tiro") or [""]
-            max_lines = max(len(l1), len(l2), len(l3), len(l4))
-            rh = max(26.0, max_lines * 13.0 + 10.0)
+            c1 = str(ent.get("date") or "")
+            c2 = str(ent.get("court") or "")
+            c3 = str(ent.get("case_title") or "")
+            c4 = str(ent.get("learning") or "")
+            h1 = estimate_block_height(c1, (col_court - col_date) - 10, 9.5, 1.3)
+            h2 = estimate_block_height(c2, (col_case - col_court) - 10, 9.5, 1.3)
+            h3 = estimate_block_height(c3, (col_learn - col_case) - 10, 9.5, 1.3)
+            h4 = estimate_block_height(c4, (col_end - col_learn) - 10, 9.5, 1.3)
+            rh = max(26.0, max(h1, h2, h3, h4) + 10.0)
             if y + rh > A4_HEIGHT_PT - mb - 45:
                 page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
                 y = mt
@@ -899,28 +1005,19 @@ def export_internship_diary_pdf(
             page.draw_rect(fitz.Rect(col_date, y, col_end, y + rh), color=(0.2, 0.2, 0.2), width=0.5)
             for cx in (col_court, col_case, col_learn):
                 page.draw_line((cx, y), (cx, y + rh), color=(0.2, 0.2, 0.2), width=0.5)
-            for i, ln in enumerate(l1):
-                page.insert_text((col_date + 5, y + 14 + i * 13), ln, fontname="tibo", fontsize=9.5, color=(0, 0, 0))
-            for i, ln in enumerate(l2):
-                page.insert_text((col_court + 5, y + 14 + i * 13), ln, fontname="tiro", fontsize=9.5, color=(0, 0, 0))
-            for i, ln in enumerate(l3):
-                page.insert_text((col_case + 5, y + 14 + i * 13), ln, fontname="tiro", fontsize=9.5, color=(0, 0, 0))
-            for i, ln in enumerate(l4):
-                page.insert_text((col_learn + 5, y + 14 + i * 13), ln, fontname="tiro", fontsize=9.5, color=(0, 0, 0))
+            insert_rich_text(page, fitz.Rect(col_date + 4, y + 5, col_court - 4, y + rh - 3), c1, fontsize=9.5, bold=True)
+            insert_rich_text(page, fitz.Rect(col_court + 5, y + 5, col_case - 4, y + rh - 3), c2, fontsize=9.5)
+            insert_rich_text(page, fitz.Rect(col_case + 5, y + 5, col_learn - 4, y + rh - 3), c3, fontsize=9.5)
+            insert_rich_text(page, fitz.Rect(col_learn + 5, y + 5, col_end - 4, y + rh - 3), c4, fontsize=9.5)
             y += rh
 
-        # Signature block on final page
         sig_y = max(y + 34.0, A4_HEIGHT_PT - 90.0)
         if sig_y > A4_HEIGHT_PT - 55.0:
             page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
             sig_y = 110.0
-        page.insert_text((ml, sig_y), "Signature of Intern: ____________________", fontname="tiro", fontsize=11, color=(0, 0, 0))
-        right_sig = "Signature of Advocate / Mentor: ____________________"
-        rw = fitz.get_text_length(right_sig, "tiro", 11)
-        page.insert_text((col_end - rw, sig_y), right_sig, fontname="tiro", fontsize=11, color=(0, 0, 0))
+        insert_rich_text(page, fitz.Rect(ml, sig_y, ml + 250, sig_y + 22), "Signature of Intern: __________________", fontsize=10.5)
+        insert_rich_text(page, fitz.Rect(col_end - 260, sig_y, col_end, sig_y + 22), "Signature of Advocate / Mentor: _______________", fontsize=10.5, align="right")
 
-        doc.set_metadata({"title": "", "author": "", "subject": "", "creator": "", "producer": ""})
-        doc.save(out_path, garbage=4, deflate=True)
-        return out_path
+        return finalize_unicode_pdf(doc, out_path)
     finally:
         doc.close()

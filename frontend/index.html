@@ -3,11 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>eMunshi — Indian Court e-Filing Desk</title>
+  <title>eMunshi — Indian Court e-Filing &amp; Document Desk</title>
+  <meta name="description" content="Free zero-retention Indian Court e-Filing PDF desk, Judgment Finder, and Law Intern &amp; Student tools. Process PDFs, auto-bookmark scans, straighten tilted pages, redact Aadhaar/phone numbers, and convert IPC/CrPC/IEA to BNS/BNSS/BSA." />
+  <meta property="og:title" content="eMunshi — Indian Court e-Filing &amp; Document Desk" />
+  <meta property="og:description" content="Zero-retention browser-side e-Filing PDF desk, Case Law Finder, IPC↔BNS Converter, Case Briefs, Court Drafts &amp; Internship Diary." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://emunshi-in.web.app/" />
+  <meta name="theme-color" content="#1E293B" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600&family=Merriweather:wght@700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
 </head>
 <body>
   <!-- Top Header -->
@@ -37,7 +44,7 @@
   <!-- Understated Zero-Retention Privacy Banner -->
   <div class="trust-banner">
     <div class="container trust-banner-inner">
-      <span data-i18n="privacyBanner">🔒 Zero-Retention Privacy: Files are permanently deleted from the server the instant your download completes.</span>
+      <span data-i18n="privacyBanner">🔒 Zero-Retention Privacy: PDFs are processed directly in your browser. Any AI/export temp files are permanently deleted instantly.</span>
     </div>
   </div>
 
@@ -50,253 +57,20 @@
     </div>
   </nav>
 
-  <!-- Step Indicator (e-Filing Desk only) -->
-  <nav class="stepper-wrap" id="filingStepper" aria-label="Workflow steps">
-    <div class="container stepper">
-      <button type="button" class="step-item active" id="navStep1">
-        <span class="step-num">1</span>
-        <span data-i18n="step1Title">Upload &amp; Configure</span>
-      </button>
-      <div class="step-line"></div>
-      <button type="button" class="step-item" id="navStep2" disabled>
-        <span class="step-num">2</span>
-        <span data-i18n="step2Title">Review &amp; Edit</span>
-      </button>
-      <div class="step-line"></div>
-      <button type="button" class="step-item" id="navStep3" disabled>
-        <span class="step-num">3</span>
-        <span data-i18n="step3Title">Download &amp; Verify</span>
-      </button>
-    </div>
-  </nav>
-
   <main class="container main-content">
     <!-- Global Alert / Notice -->
     <div id="globalNotice" class="notice hidden" role="status"></div>
 
-    <!-- ==================== STEP 1: UPLOAD & CONFIGURE ==================== -->
+    <!-- ==================== TAB 1: INSTANT CLIENT-SIDE E-FILING DESK ==================== -->
     <section id="step1Section" class="panel">
       <div class="panel-header">
         <h1 class="page-title" data-i18n="uploadHeading">Prepare Court-Ready e-Filing PDF</h1>
-        <p class="page-desc" data-i18n="uploadDesc">
-          Upload raw mobile camera photos or scanned PDFs. eMunshi straightens, removes shadows, sequences pages, audits registry defects, and formats them strictly to Indian court standards.
-        </p>
+        <p class="page-desc" data-i18n="uploadDesc">Loading instant local PDF engine…</p>
       </div>
-
-      <!-- Dropzone -->
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload documents">
-        <input type="file" id="fileInput" multiple accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf" hidden />
-        <div class="dropzone-icon" aria-hidden="true">📄</div>
-        <div class="dropzone-title" data-i18n="dropTitle">Tap to capture / upload scans or drag files here</div>
-        <div class="dropzone-hint" data-i18n="dropHint">Supports JPG, PNG, WEBP &amp; PDF · Multiple files allowed</div>
-        <div class="dropzone-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btnPickFiles" data-i18n="selectFiles">Select Files</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnClearFiles" hidden data-i18n="clearFiles">Clear</button>
-        </div>
-      </div>
-
-      <!-- Selected File List -->
-      <div id="selectedFilesWrap" class="selected-files hidden">
-        <div class="selected-files-header">
-          <span id="selectedFilesCount">0 files selected</span>
-        </div>
-        <ul id="selectedFilesList" class="file-list"></ul>
-      </div>
-
-      <!-- Court Preset & Processing Options -->
-      <div class="config-grid">
-        <div class="field-group">
-          <label for="presetSelect" class="field-label" data-i18n="courtPresetLabel">Court Preset (1-Click)</label>
-          <select id="presetSelect" class="select-input">
-            <option value="district">District Court (e-Filing 3.0)</option>
-            <option value="high_court">High Court</option>
-            <option value="supreme_court">Supreme Court</option>
-            <option value="nclt">NCLT / Tribunals</option>
-          </select>
-          <p class="field-hint" id="presetNote">150 DPI · 20 MB limit · Standard left binding margin</p>
-        </div>
-
-        <div class="field-group">
-          <label class="field-label" data-i18n="scanModeLabel">Scan Output Mode</label>
-          <div class="segmented">
-            <button type="button" class="seg-btn active" data-colormode="bw" data-i18n="modeBW">Court Standard B&amp;W</button>
-            <button type="button" class="seg-btn" data-colormode="color" data-i18n="modeColor">Enhanced Color</button>
-          </div>
-          <p class="field-hint" data-i18n="scanModeHint">Use Enhanced Color to preserve blue ink signatures &amp; court stamps.</p>
-        </div>
-      </div>
-
-      <!-- Clean Toggles -->
-      <div class="toggles-grid">
-        <label class="toggle-card">
-          <input type="checkbox" id="optAutoRotate" checked />
-          <div>
-            <div class="toggle-title" data-i18n="optAutoRotateTitle">Auto-Rotate &amp; Deskew</div>
-            <div class="toggle-sub" data-i18n="optAutoRotateSub">Fix sideways/upside-down &amp; tilted camera scans</div>
-          </div>
-        </label>
-
-        <label class="toggle-card">
-          <input type="checkbox" id="optRemoveBlanks" checked />
-          <div>
-            <div class="toggle-title" data-i18n="optRemoveBlanksTitle">Blank Page Auto-Removal</div>
-            <div class="toggle-sub" data-i18n="optRemoveBlanksSub">Automatically skip empty back-side scans</div>
-          </div>
-        </label>
-
-        <label class="toggle-card">
-          <input type="checkbox" id="optAutoSequence" checked />
-          <div>
-            <div class="toggle-title" data-i18n="optAutoSequenceTitle">AI Index Reader &amp; Sequencer</div>
-            <div class="toggle-sub" data-i18n="optAutoSequenceSub">Detect Index page &amp; reorder jumbled pages</div>
-          </div>
-        </label>
-
-        <label class="toggle-card">
-          <input type="checkbox" id="optEnableOcr" />
-          <div>
-            <div class="toggle-title" data-i18n="optOcrTitle">Searchable OCR (Hindi + English)</div>
-            <div class="toggle-sub" data-i18n="optOcrSub">Optional eng+hin text layer (skips safely if unavailable)</div>
-          </div>
-        </label>
-      </div>
-
-      <div class="step-actions">
-        <button type="button" class="btn btn-primary btn-lg" id="btnProcess" disabled>
-          <span class="btn-label" data-i18n="processBtn">Process &amp; Preview (Free)</span>
-          <span class="spinner hidden" id="processSpinner"></span>
-        </button>
-      </div>
-
-      <!-- Subtle Pricing Bar -->
-      <div class="pricing-bar">
-        <span data-i18n="pricingBar">Free Launch Beta — Zero Storage, Unlimited Trial</span>
-      </div>
-    </section>
-
-    <!-- ==================== STEP 2: REVIEW & EDIT ==================== -->
-    <section id="step2Section" class="hidden">
-      <!-- Stats Summary Strip -->
-      <div class="summary-strip" id="summaryStrip">
-        <div class="stat-box">
-          <div class="stat-val" id="statPages">0</div>
-          <div class="stat-lbl" data-i18n="statPages">Cleaned Pages</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-val" id="statBlanks">0</div>
-          <div class="stat-lbl" data-i18n="statBlanks">Blanks Removed</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-val" id="statRotated">0</div>
-          <div class="stat-lbl" data-i18n="statRotated">Auto-Rotated</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-val" id="statPreset">150 DPI</div>
-          <div class="stat-lbl" id="statLimit">20 MB Max</div>
-        </div>
-      </div>
-
-      <div class="review-layout">
-        <!-- Left Main Column: Page Thumbnails Grid (Drag & Drop) -->
-        <div class="panel">
-          <div class="panel-header row-between">
-            <div>
-              <h2 class="section-title" data-i18n="pagesHeading">Cleaned Pages (Drag to Reorder)</h2>
-              <p class="field-hint" data-i18n="pagesSub">Click “Redact” to permanently black out Aadhaar, phone numbers, or names. Add Annexure tags as needed.</p>
-            </div>
-            <div class="header-mini-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="btnExportDocx" data-i18n="exportDocxBtn">Export Typed Copy (.docx)</button>
-            </div>
-          </div>
-
-          <div id="ocrNoticeBar" class="inline-notice hidden"></div>
-          <div id="pagesGrid" class="pages-grid"></div>
-        </div>
-
-        <!-- Right Sidebar: Audit Checklist, Bookmarks & Output Controls -->
-        <aside class="sidebar-stack">
-          <!-- Pre-Filing Registry Defect Audit -->
-          <div class="panel sidebar-panel">
-            <div class="sidebar-title-row">
-              <h3 class="sidebar-title" data-i18n="auditHeading">Pre-Filing Registry Defect Audit</h3>
-              <span class="badge" id="aiBadge">Local</span>
-            </div>
-            <p class="field-hint" id="aiSummaryText"></p>
-            <ul id="auditList" class="audit-list"></ul>
-          </div>
-
-          <!-- Pagination & Auto-Index Options -->
-          <div class="panel sidebar-panel">
-            <h3 class="sidebar-title" data-i18n="formattingHeading">Pagination &amp; Index</h3>
-
-            <label class="inline-check">
-              <input type="checkbox" id="optPagination" />
-              <span data-i18n="stampPageNums">Stamp Court Page Numbers</span>
-            </label>
-
-            <div class="field-group compact">
-              <label for="paginationPosSelect" class="field-label-sm" data-i18n="pagePosLabel">Number Position</label>
-              <select id="paginationPosSelect" class="select-input select-sm">
-                <option value="top-right" data-i18n="posTopRight">Top-Right (Standard)</option>
-                <option value="bottom-center" data-i18n="posBottomCenter">Bottom-Center</option>
-              </select>
-            </div>
-
-            <label class="inline-check">
-              <input type="checkbox" id="optSkipIndex" checked />
-              <span data-i18n="skipIndexLabel">Skip Index page (start Page 1 after it)</span>
-            </label>
-
-            <div class="divider"></div>
-
-            <label class="inline-check">
-              <input type="checkbox" id="optGenerateIndex" />
-              <span data-i18n="reverseIndexLabel">Auto-Generate Court Index Page (Reverse Mode)</span>
-            </label>
-            <div class="field-group compact hidden" id="caseTitleWrap">
-              <label for="caseTitleInput" class="field-label-sm" data-i18n="caseTitleLabel">Case Title / Court Heading</label>
-              <input type="text" id="caseTitleInput" class="text-input text-sm" value="BEFORE THE HON'BLE COURT" />
-            </div>
-          </div>
-
-          <!-- Editable PDF Bookmarks (TOC) -->
-          <div class="panel sidebar-panel">
-            <div class="sidebar-title-row">
-              <h3 class="sidebar-title" data-i18n="bookmarksHeading">PDF Bookmarks (TOC)</h3>
-              <button type="button" class="btn btn-ghost btn-xs" id="btnAddBookmark" data-i18n="addBookmark">+ Add</button>
-            </div>
-            <div id="bookmarksList" class="bookmarks-list"></div>
-          </div>
-
-          <!-- Step 2 -> Step 3 Generate Button -->
-          <div class="panel sidebar-panel generate-panel">
-            <button type="button" class="btn btn-primary btn-lg btn-block" id="btnGenerate">
-              <span class="btn-label" data-i18n="generateBtn">Generate Final Court PDF</span>
-              <span class="spinner hidden" id="generateSpinner"></span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm btn-block" id="btnStartOver" data-i18n="startOverBtn">Start Over &amp; Wipe Session</button>
-          </div>
-        </aside>
-      </div>
-    </section>
-
-    <!-- ==================== STEP 3: DOWNLOAD & DELETION CONFIRMATION ==================== -->
-    <section id="step3Section" class="panel success-panel hidden">
-      <div class="deletion-badge" id="deletionBadge">
-        <span aria-hidden="true">✓</span>
-        <span id="deletionBadgeText" data-i18n="deletedBadge">Zero-Retention Confirmed: Temporary server files permanently deleted.</span>
-      </div>
-
-      <h2 class="success-title" data-i18n="doneHeading">Your Court-Ready Filing is Ready</h2>
-      <p class="page-desc" id="doneMeta">PDF generated and downloaded to your device.</p>
-
-      <div class="done-actions">
-        <button type="button" class="btn btn-secondary" id="btnWhatsAppShare" data-i18n="whatsappBtn">Share 1-Time Link on WhatsApp</button>
-        <button type="button" class="btn btn-primary" id="btnNewFiling" data-i18n="newFilingBtn">Prepare Another Filing</button>
-      </div>
-
-      <div class="pricing-bar">
-        <span data-i18n="pricingBar">Free Launch Beta — Zero Storage, Unlimited Trial</span>
+      <div class="skeleton-card" aria-hidden="true">
+        <div class="skeleton skel-line lg w-60"></div>
+        <div class="skeleton skel-line w-85"></div>
+        <div class="skeleton skel-line w-40"></div>
       </div>
     </section>
 
@@ -305,7 +79,7 @@
       <div class="panel-header">
         <h1 class="page-title" data-i18n="jdgHeading">Judgment Finder &amp; Case Law Compilation</h1>
         <p class="page-desc" data-i18n="jdgDesc">
-          Search verified Indian judgments by case facts or exact citation. Summaries are grounded strictly in fetched excerpts — never fabricated.
+          Search verified Indian Supreme Court &amp; High Court judgments by case facts or exact citation using Gemini Search Grounding and our curated landmark library.
         </p>
       </div>
 
@@ -322,6 +96,7 @@
           id="jdgQueryInput"
           class="text-input jdg-input"
           placeholder="e.g., cheque bounce security cheque defence 138 NI Act"
+          data-i18n-placeholder="jdgFactsPh"
           required
         />
         <button type="submit" class="btn btn-primary" id="btnSearchJudgments">
@@ -333,9 +108,9 @@
       <!-- Quick Example Chips -->
       <div class="jdg-examples" id="jdgExamples">
         <span class="field-hint" data-i18n="jdgTryLabel">Try:</span>
-        <button type="button" class="chip-btn" data-mode="facts" data-q="cheque bounce security cheque defence 138 NI Act">138 NI Act Security Cheque</button>
+        <button type="button" class="chip-btn" data-mode="facts" data-q="cheque bounce security cheque defence 138 NI Act" data-i18n="chip138">138 NI Act Security Cheque</button>
         <button type="button" class="chip-btn" data-mode="name" data-q="Arnesh Kumar v. State of Bihar">Arnesh Kumar v. State of Bihar</button>
-        <button type="button" class="chip-btn" data-mode="facts" data-q="anticipatory bail economic offence CrPC 438">Anticipatory Bail (Sec 438)</button>
+        <button type="button" class="chip-btn" data-mode="facts" data-q="anticipatory bail economic offence CrPC 438" data-i18n="chip438">Anticipatory Bail (Sec 438)</button>
       </div>
 
       <!-- Understated Legal Disclaimer -->
@@ -343,7 +118,7 @@
         Verify full judgment text from the official court record before citing in court.
       </div>
 
-      <!-- Search Queries Used + Notice -->
+      <!-- Engine Meta + Notice -->
       <div id="jdgMetaBar" class="jdg-meta hidden"></div>
       <div id="jdgNoticeBar" class="inline-notice hidden"></div>
 
@@ -366,23 +141,23 @@
 
       <!-- 6 Sub-tool Navigation Pills -->
       <div class="subtab-bar" role="tablist" aria-label="Intern tools">
-        <button type="button" class="subtab-btn active" data-subtab="brief">Case Brief</button>
-        <button type="button" class="subtab-btn" data-subtab="law">IPC/CrPC/IEA ↔ BNS/BNSS/BSA</button>
-        <button type="button" class="subtab-btn" data-subtab="dates">List of Dates</button>
-        <button type="button" class="subtab-btn" data-subtab="drafts">Intern Drafts (.docx)</button>
-        <button type="button" class="subtab-btn" data-subtab="memorial">Moot Formatter</button>
-        <button type="button" class="subtab-btn" data-subtab="diary">Internship Diary</button>
+        <button type="button" class="subtab-btn active" data-subtab="brief" data-i18n="subBrief">Case Brief</button>
+        <button type="button" class="subtab-btn" data-subtab="law" data-i18n="subLaw">IPC/CrPC/IEA ↔ BNS/BNSS/BSA</button>
+        <button type="button" class="subtab-btn" data-subtab="dates" data-i18n="subDates">List of Dates</button>
+        <button type="button" class="subtab-btn" data-subtab="drafts" data-i18n="subDrafts">Intern Drafts (.docx)</button>
+        <button type="button" class="subtab-btn" data-subtab="memorial" data-i18n="subMemorial">Moot Formatter</button>
+        <button type="button" class="subtab-btn" data-subtab="diary" data-i18n="subDiary">Internship Diary</button>
       </div>
 
       <!-- Sub-tool 1: Case Brief Generator -->
       <div id="subBrief" class="subtool-pane">
         <div class="field-group">
-          <label class="field-label">Upload Judgment PDF / TXT or Paste Text</label>
+          <label class="field-label" data-i18n="cbLabel">Upload Judgment PDF / TXT or Paste Text</label>
           <input type="file" id="cbFile" class="file-input-sm" accept=".pdf,.docx,.txt" />
-          <textarea id="cbText" class="textarea-input" rows="5" placeholder="Paste judgment excerpt or text here (optional if uploading a file)…"></textarea>
+          <textarea id="cbText" class="textarea-input" rows="5" placeholder="Paste judgment excerpt or text here (optional if uploading a file)…" data-i18n-placeholder="cbPh"></textarea>
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-primary" id="btnGenBrief">Generate Case Brief</button>
+          <button type="button" class="btn btn-primary" id="btnGenBrief" data-i18n="cbBtn">Generate Case Brief</button>
         </div>
         <div id="cbResult" class="result-card hidden"></div>
       </div>
@@ -390,11 +165,11 @@
       <!-- Sub-tool 2: Old ↔ New Law Converter -->
       <div id="subLaw" class="subtool-pane hidden">
         <form id="lawConvertForm" class="jdg-search-row">
-          <input type="text" id="lawQuery" class="text-input jdg-input" placeholder="e.g., 420 IPC, 438 CrPC, 65B IEA, 318 BNS, defamation" />
-          <button type="submit" class="btn btn-primary" id="btnLawConvert">Convert Section</button>
+          <input type="text" id="lawQuery" class="text-input jdg-input" placeholder="e.g., 420 IPC, 438 CrPC, 65B IEA, 318 BNS, defamation" data-i18n-placeholder="lawPh" />
+          <button type="submit" class="btn btn-primary" id="btnLawConvert" data-i18n="lawBtn">Convert Section</button>
         </form>
         <div class="jdg-examples">
-          <span class="field-hint">Quick lookup:</span>
+          <span class="field-hint" data-i18n="lawQuick">Quick lookup:</span>
           <button type="button" class="chip-btn law-chip" data-q="420 IPC">420 IPC</button>
           <button type="button" class="chip-btn law-chip" data-q="438 CrPC">438 CrPC</button>
           <button type="button" class="chip-btn law-chip" data-q="65B IEA">65B IEA</button>
@@ -407,10 +182,10 @@
           <table class="clean-table" id="lawTable">
             <thead>
               <tr>
-                <th>Old Code (IPC/CrPC/IEA)</th>
-                <th>New Code (BNS/BNSS/BSA)</th>
-                <th>Subject</th>
-                <th>Key Change</th>
+                <th data-i18n="lawColOld">Old Code (IPC/CrPC/IEA)</th>
+                <th data-i18n="lawColNew">New Code (BNS/BNSS/BSA)</th>
+                <th data-i18n="lawColTopic">Subject</th>
+                <th data-i18n="lawColChange">Key Change</th>
               </tr>
             </thead>
             <tbody id="lawTableBody"></tbody>
@@ -421,22 +196,22 @@
       <!-- Sub-tool 3: List of Dates & Events -->
       <div id="subDates" class="subtool-pane hidden">
         <div class="field-group">
-          <label class="field-label">Case / Matter Heading (Optional)</label>
-          <input type="text" id="lodTitle" class="text-input" placeholder="e.g., ABC v. State of Delhi" />
+          <label class="field-label" data-i18n="lodTitleLbl">Case / Matter Heading (Optional)</label>
+          <input type="text" id="lodTitle" class="text-input" placeholder="e.g., ABC v. State of Delhi" data-i18n-placeholder="lodTitlePh" />
         </div>
         <div class="field-group compact">
-          <label class="field-label">Upload FIR / Petition PDF or Paste Text</label>
+          <label class="field-label" data-i18n="lodFileLbl">Upload FIR / Petition PDF or Paste Text</label>
           <input type="file" id="lodFile" class="file-input-sm" accept=".pdf,.docx,.txt" />
-          <textarea id="lodText" class="textarea-input" rows="5" placeholder="Paste factual narrative containing dates…"></textarea>
+          <textarea id="lodText" class="textarea-input" rows="5" placeholder="Paste factual narrative containing dates…" data-i18n-placeholder="lodPh"></textarea>
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-primary" id="btnGenDates">Extract List of Dates</button>
-          <button type="button" class="btn btn-secondary hidden" id="btnLodDocx">Export .docx</button>
-          <button type="button" class="btn btn-secondary hidden" id="btnLodPdf">Export A4 PDF</button>
+          <button type="button" class="btn btn-primary" id="btnGenDates" data-i18n="lodBtn">Extract List of Dates</button>
+          <button type="button" class="btn btn-secondary hidden" id="btnLodDocx" data-i18n="exportDocx">Export .docx</button>
+          <button type="button" class="btn btn-secondary hidden" id="btnLodPdf" data-i18n="exportPdf">Export A4 PDF</button>
         </div>
         <div id="lodResultWrap" class="table-wrap hidden">
           <table class="clean-table">
-            <thead><tr><th style="width:140px;">Date</th><th>Event / Particulars</th></tr></thead>
+            <thead><tr><th style="width:140px;" data-i18n="lodColDate">Date</th><th data-i18n="lodColEvent">Event / Particulars</th></tr></thead>
             <tbody id="lodTableBody"></tbody>
           </table>
         </div>
@@ -446,7 +221,7 @@
       <div id="subDrafts" class="subtool-pane hidden">
         <div class="config-grid" style="margin-top:0;">
           <div class="field-group">
-            <label class="field-label" for="drfType">Select Court Draft</label>
+            <label class="field-label" for="drfType" data-i18n="drfTypeLbl">Select Court Draft</label>
             <select id="drfType" class="select-input">
               <option value="exemption">Exemption from Personal Appearance Application</option>
               <option value="adjournment">Adjournment Application</option>
@@ -457,49 +232,49 @@
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label" for="drfDate">Date</label>
+            <label class="field-label" for="drfDate" data-i18n="drfDateLbl">Date</label>
             <input type="text" id="drfDate" class="text-input" placeholder="e.g., 25.12.2026" />
           </div>
           <div class="field-group">
-            <label class="field-label" for="drfCourt">Court Name / Authority</label>
+            <label class="field-label" for="drfCourt" id="drfCourtLabel" data-i18n="drfCourtLbl">Court Name / Authority</label>
             <input type="text" id="drfCourt" class="text-input" placeholder="e.g., Court of Chief Judicial Magistrate, Saket" />
           </div>
           <div class="field-group">
-            <label class="field-label" for="drfCaseNo">Case No. / Reference</label>
+            <label class="field-label" for="drfCaseNo" data-i18n="drfCaseNoLbl">Case No. / Reference</label>
             <input type="text" id="drfCaseNo" class="text-input" placeholder="e.g., CC No. 1234/2026" />
           </div>
           <div class="field-group">
-            <label class="field-label" for="drfParties">Parties (Petitioner v. Respondent)</label>
+            <label class="field-label" for="drfParties" data-i18n="drfPartiesLbl">Parties (Petitioner v. Respondent)</label>
             <input type="text" id="drfParties" class="text-input" placeholder="e.g., Ramesh Kumar v. Suresh Verma" />
           </div>
           <div class="field-group">
-            <label class="field-label" for="drfAdvocate">Advocate / Applicant Name</label>
+            <label class="field-label" for="drfAdvocate" id="drfAdvLabel" data-i18n="drfAdvLbl">Advocate / Applicant Name</label>
             <input type="text" id="drfAdvocate" class="text-input" placeholder="e.g., Adv. Prem Mishra (D/1234/2024)" />
           </div>
         </div>
         <div class="field-group compact">
-          <label class="field-label" for="drfDetails">Reason / Facts / Cheque Details / RTI Queries</label>
-          <textarea id="drfDetails" class="textarea-input" rows="4" placeholder="Enter specific grounds, cheque number & amount, or information requested…"></textarea>
+          <label class="field-label" for="drfDetails" data-i18n="drfDetailsLbl">Reason / Facts / Cheque Details / RTI Queries</label>
+          <textarea id="drfDetails" class="textarea-input" rows="4" placeholder="Enter specific grounds, cheque number &amp; amount, or information requested…"></textarea>
         </div>
         <div class="inline-actions">
-          <button type="button" class="btn btn-primary" id="btnDownloadDraft">Download Formatted .docx</button>
+          <button type="button" class="btn btn-primary" id="btnDownloadDraft" data-i18n="drfBtn">Download Formatted .docx</button>
         </div>
       </div>
 
       <!-- Sub-tool 5: Practical File & Moot Memorial Formatter -->
       <div id="subMemorial" class="subtool-pane hidden">
         <div class="field-group">
-          <label class="field-label">Document / Memorial Title</label>
+          <label class="field-label" data-i18n="memTitleLbl">Document / Memorial Title</label>
           <input type="text" id="memTitle" class="text-input" placeholder="e.g., Memorial on Behalf of the Petitioner" />
         </div>
         <div class="field-group compact">
-          <label class="field-label">Upload Rough .docx / .txt / .pdf or Paste Draft</label>
+          <label class="field-label" data-i18n="memFileLbl">Upload Rough .docx / .txt / .pdf or Paste Draft</label>
           <input type="file" id="memFile" class="file-input-sm" accept=".docx,.txt,.pdf" />
           <textarea id="memText" class="textarea-input" rows="6" placeholder="Paste rough text here. Uppercase or numbered headings will auto-build the Table of Contents…"></textarea>
         </div>
-        <p class="field-hint">Auto-formats to Times New Roman 12pt · 1.5 line spacing · 1-inch margins · Bold centered headings · Dynamic page numbers · Auto Table of Contents page.</p>
+        <p class="field-hint" data-i18n="memHint">Auto-formats to Times New Roman 12pt · 1.5 line spacing · 1-inch margins · Bold centered headings · Dynamic page numbers · Auto Table of Contents with page column.</p>
         <div class="inline-actions">
-          <button type="button" class="btn btn-primary" id="btnFormatMemorial">Format &amp; Download .docx</button>
+          <button type="button" class="btn btn-primary" id="btnFormatMemorial" data-i18n="memBtn">Format &amp; Download .docx</button>
         </div>
       </div>
 
@@ -507,19 +282,19 @@
       <div id="subDiary" class="subtool-pane hidden">
         <div class="config-grid" style="margin-top:0;">
           <div class="field-group">
-            <label class="field-label">Student Name</label>
+            <label class="field-label" data-i18n="dryStudentLbl">Student Name</label>
             <input type="text" id="dryStudent" class="text-input" placeholder="Full Name" />
           </div>
           <div class="field-group">
-            <label class="field-label">Law College / University</label>
+            <label class="field-label" data-i18n="dryCollegeLbl">Law College / University</label>
             <input type="text" id="dryCollege" class="text-input" placeholder="College Name" />
           </div>
           <div class="field-group">
-            <label class="field-label">Chamber / Advocate Mentor</label>
+            <label class="field-label" data-i18n="dryChamberLbl">Chamber / Advocate Mentor</label>
             <input type="text" id="dryChamber" class="text-input" placeholder="Adv. / Law Firm Name" />
           </div>
           <div class="field-group">
-            <label class="field-label">Internship Period</label>
+            <label class="field-label" data-i18n="dryPeriodLbl">Internship Period</label>
             <input type="text" id="dryPeriod" class="text-input" placeholder="e.g., 01 June – 30 June 2026" />
           </div>
         </div>
@@ -527,37 +302,37 @@
         <div class="divider"></div>
         <div class="config-grid" style="margin-top:0;">
           <div class="field-group">
-            <label class="field-label">Entry Date</label>
+            <label class="field-label" data-i18n="dryDateLbl">Entry Date</label>
             <input type="text" id="dryDate" class="text-input" placeholder="e.g., 25.12.2026" />
           </div>
           <div class="field-group">
-            <label class="field-label">Court / Bench</label>
+            <label class="field-label" data-i18n="dryCourtLbl">Court / Bench</label>
             <input type="text" id="dryCourt" class="text-input" placeholder="e.g., Delhi HC, Court No. 4" />
           </div>
           <div class="field-group">
-            <label class="field-label">Case No. &amp; Parties</label>
+            <label class="field-label" data-i18n="dryCaseLbl">Case No. &amp; Parties</label>
             <input type="text" id="dryCase" class="text-input" placeholder="e.g., W.P.(C) 442/2026" />
           </div>
           <div class="field-group">
-            <label class="field-label">Key Learning / Observation</label>
+            <label class="field-label" data-i18n="dryLearnLbl">Key Learning / Observation</label>
             <input type="text" id="dryLearn" class="text-input" placeholder="Observed maintainability arguments…" />
           </div>
         </div>
 
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary" id="btnAddDiaryEntry">+ Add Daily Entry</button>
-          <button type="button" class="btn btn-primary" id="btnExportDiaryPdf">Export College Submission PDF</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnClearDiary">Clear Saved Entries</button>
+          <button type="button" class="btn btn-secondary" id="btnAddDiaryEntry" data-i18n="dryAddBtn">+ Add Daily Entry</button>
+          <button type="button" class="btn btn-primary" id="btnExportDiaryPdf" data-i18n="dryExportBtn">Export College Submission PDF</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnClearDiary" data-i18n="dryClearBtn">Clear Saved Entries</button>
         </div>
-        <p class="field-hint">Entries are saved privately in your browser's local storage (zero server retention).</p>
+        <p class="field-hint" data-i18n="dryHint">Student profile &amp; entries are saved privately in your browser's local storage (zero server retention).</p>
         <div class="table-wrap">
           <table class="clean-table">
             <thead>
               <tr>
-                <th style="width:105px;">Date</th>
-                <th style="width:150px;">Court / Bench</th>
-                <th>Case No. &amp; Parties</th>
-                <th>Key Learning</th>
+                <th style="width:105px;" data-i18n="dryColDate">Date</th>
+                <th style="width:150px;" data-i18n="dryColCourt">Court / Bench</th>
+                <th data-i18n="dryColCase">Case No. &amp; Parties</th>
+                <th data-i18n="dryColLearn">Key Learning</th>
                 <th style="width:42px;"></th>
               </tr>
             </thead>
@@ -572,33 +347,6 @@
     </section>
   </main>
 
-  <!-- Redaction Modal -->
-  <div id="redactionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="redactionModalTitle">
-    <div class="modal-backdrop" id="redactionBackdrop"></div>
-    <div class="modal-dialog">
-      <div class="modal-header">
-        <div>
-          <h3 id="redactionModalTitle" data-i18n="redactTitle">Permanent Redaction Tool</h3>
-          <p class="field-hint" data-i18n="redactHint">Drag on the page to draw solid black boxes. Flattened permanently into the PDF image.</p>
-        </div>
-        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseRedact" aria-label="Close">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="redact-canvas-wrap">
-          <canvas id="redactCanvas"></canvas>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <span class="field-hint" id="redactCountLabel">0 boxes drawn</span>
-        <div class="modal-footer-btns">
-          <button type="button" class="btn btn-ghost btn-sm" id="btnUndoRedact" data-i18n="undoBox">Undo Last</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnClearRedact" data-i18n="clearBoxes">Clear All</button>
-          <button type="button" class="btn btn-primary btn-sm" id="btnSaveRedact" data-i18n="saveRedact">Apply Redactions</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <footer class="footer">
     <div class="container footer-inner">
       <span>eMunshi · Indian Court e-Filing &amp; Document Preparation Desk</span>
@@ -606,9 +354,9 @@
     </div>
   </footer>
 
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=5"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-  <script src="instant-desk.js?v=4" defer></script>
+  <script src="instant-desk.js?v=5" defer></script>
 </body>
 </html>

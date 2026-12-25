@@ -1,177 +1,202 @@
-/* eMunshi — Frontend Application Logic (Vanilla JS)
-   Bilingual English / हिंदी UI, Drag-and-Drop Reordering,
-   Permanent Redaction Canvas Tool, AI Defect Audit, Bookmarks,
-   Typed Copy (.docx) Export, and Instant Zero-Retention Confirmation. */
+/* eMunshi — Core App Controller (Vanilla JS)
+   Bilingual English / हिंदी UI (persisted in localStorage), Judgment Finder,
+   6-Tool Intern & Student Desk (with persisted Diary Profile + Entries),
+   300ms Debounced Search, Skeleton Loaders, Empty States & 30s API Timeout/Retry. */
 
 (function () {
   "use strict";
 
-  // Production Deployment API Base (Render backend + Firebase Hosting frontend)
   const API_BASE =
     window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
       ? ""
       : "https://emunshi-api.onrender.com";
 
   const DIARY_STORAGE_KEY = "emunshi_internship_diary_v1";
+  const DIARY_PROFILE_KEY = "emunshi_internship_profile_v1";
+  const LANG_STORAGE_KEY = "emunshi_lang_v1";
+  const API_TIMEOUT_MS = 30000;
 
   const I18N = {
     en: {
       brandSub: "Indian Court e-Filing & Document Desk",
+      privacyBanner: "🔒 Zero-Retention Privacy: PDFs are processed directly in your browser. Any AI/export temp files are permanently deleted instantly.",
       tabFiling: "e-Filing Desk",
       tabJudgments: "⚖️ Judgment Finder",
       tabIntern: "🎓 Intern & Student Desk",
-      internHeading: "Intern & Student Desk",
-      internDesc: "Six practical, zero-watermark tools built for Indian law students and court interns. Uploaded files are permanently deleted immediately after processing.",
+      uploadHeading: "Prepare Court-Ready e-Filing PDF",
+      uploadDesc: "Loading instant local PDF engine…",
+      pricingBar: "Free Launch Beta — Zero Storage, Unlimited Trial",
+      footerNote: "Built for Advocates & Court Clerks · Strict Zero-Retention Architecture",
+      // Judgment Finder
       jdgHeading: "Judgment Finder & Case Law Compilation",
       jdgDesc: "Search verified Indian Supreme Court & High Court judgments by case facts or exact citation using Gemini Search Grounding and our curated landmark library.",
       jdgModeFacts: "By Case Facts",
       jdgModeName: "By Judgment Name / Citation",
+      jdgFactsPh: "e.g., cheque bounce security cheque defence 138 NI Act",
+      jdgNamePh: "e.g., Arnesh Kumar v. State of Bihar",
       jdgSearchBtn: "Search Case Law",
       jdgTryLabel: "Try:",
+      chip138: "138 NI Act Security Cheque",
+      chip438: "Anticipatory Bail (Sec 438)",
       jdgDisclaimer: "Verify full judgment text from the official court record before citing in court.",
-      privacyBanner: "🔒 Zero-Retention Privacy: Files are permanently deleted from the server the instant your download completes.",
-      step1Title: "Upload & Configure",
-      step2Title: "Review & Edit",
-      step3Title: "Download & Verify",
-      uploadHeading: "Prepare Court-Ready e-Filing PDF",
-      uploadDesc: "Upload raw mobile camera photos or scanned PDFs. eMunshi straightens, removes shadows, sequences pages, audits registry defects, and formats them strictly to Indian court standards.",
-      dropTitle: "Tap to capture / upload scans or drag files here",
-      dropHint: "Supports JPG, PNG, WEBP & PDF · Multiple files allowed",
-      selectFiles: "Select Files",
-      clearFiles: "Clear",
-      courtPresetLabel: "Court Preset (1-Click)",
-      scanModeLabel: "Scan Output Mode",
-      modeBW: "Court Standard B&W",
-      modeColor: "Enhanced Color",
-      scanModeHint: "Use Enhanced Color to preserve blue ink signatures & court stamps.",
-      optAutoRotateTitle: "Auto-Rotate & Deskew",
-      optAutoRotateSub: "Fix sideways/upside-down & tilted camera scans",
-      optRemoveBlanksTitle: "Blank Page Auto-Removal",
-      optRemoveBlanksSub: "Automatically skip empty back-side scans",
-      optAutoSequenceTitle: "AI Index Reader & Sequencer",
-      optAutoSequenceSub: "Detect Index page & reorder jumbled pages",
-      optOcrTitle: "Searchable OCR (Hindi + English)",
-      optOcrSub: "Optional eng+hin text layer (skips safely if unavailable)",
-      processBtn: "Process & Preview (Free)",
-      pricingBar: "Free Launch Beta — Zero Storage, Unlimited Trial",
-      statPages: "Cleaned Pages",
-      statBlanks: "Blanks Removed",
-      statRotated: "Auto-Rotated",
-      pagesHeading: "Cleaned Pages (Drag to Reorder)",
-      pagesSub: "Click “Redact” to permanently black out Aadhaar, phone numbers, or names. Add Annexure tags as needed.",
-      exportDocxBtn: "Export Typed Copy (.docx)",
-      auditHeading: "Pre-Filing Registry Defect Audit",
-      formattingHeading: "Pagination & Index",
-      stampPageNums: "Stamp Court Page Numbers",
-      pagePosLabel: "Number Position",
-      posTopRight: "Top-Right (Standard)",
-      posBottomCenter: "Bottom-Center",
-      skipIndexLabel: "Skip Index page (start Page 1 after it)",
-      reverseIndexLabel: "Auto-Generate Court Index Page (Reverse Mode)",
-      caseTitleLabel: "Case Title / Court Heading",
-      bookmarksHeading: "PDF Bookmarks (TOC)",
-      addBookmark: "+ Add",
-      generateBtn: "Generate Final Court PDF",
-      startOverBtn: "Start Over & Wipe Session",
-      deletedBadge: "Zero-Retention Confirmed: Temporary server files permanently deleted.",
-      doneHeading: "Your Court-Ready Filing is Ready",
-      whatsappBtn: "Share 1-Time Link on WhatsApp",
-      newFilingBtn: "Prepare Another Filing",
-      redactTitle: "Permanent Redaction Tool",
-      redactHint: "Drag on the page to draw solid black boxes. Flattened permanently into the PDF image.",
-      undoBox: "Undo Last",
-      clearBoxes: "Clear All",
-      saveRedact: "Apply Redactions",
-      footerNote: "Built for Advocates & Court Clerks · Strict Zero-Retention Architecture",
+      jdgPdfBtn: "Download Clean A4 PDF",
+      jdgEmptyTitle: "Search Indian Case Law",
+      jdgEmptySub: "Enter brief case facts or a judgment name/citation above, or tap a quick example chip.",
+      jdgNoMatchTitle: "No matching judgments found",
+      jdgNoMatchSub: "Try broader keywords like “438 CrPC”, “138 NI Act”, “498A”, or switch search mode.",
+      // Intern Desk
+      internHeading: "Intern & Student Desk",
+      internDesc: "Six practical, zero-watermark tools built for Indian law students and court interns. Uploaded files are permanently deleted immediately after processing.",
+      subBrief: "Case Brief",
+      subLaw: "IPC/CrPC/IEA ↔ BNS/BNSS/BSA",
+      subDates: "List of Dates",
+      subDrafts: "Intern Drafts (.docx)",
+      subMemorial: "Moot Formatter",
+      subDiary: "Internship Diary",
+      cbLabel: "Upload Judgment PDF / TXT or Paste Text",
+      cbPh: "Paste judgment excerpt or text here (optional if uploading a file)…",
+      cbBtn: "Generate Case Brief",
+      lawPh: "e.g., 420 IPC, 438 CrPC, 65B IEA, 318 BNS, defamation",
+      lawBtn: "Convert Section",
+      lawQuick: "Quick lookup:",
+      lawColOld: "Old Code (IPC/CrPC/IEA)",
+      lawColNew: "New Code (BNS/BNSS/BSA)",
+      lawColTopic: "Subject",
+      lawColChange: "Key Change",
+      lawEmpty: "No matching section found. Try e.g. “420 IPC”, “438 CrPC”, “65B IEA”, or “318 BNS”.",
+      lodTitleLbl: "Case / Matter Heading (Optional)",
+      lodTitlePh: "e.g., ABC v. State of Delhi",
+      lodFileLbl: "Upload FIR / Petition PDF or Paste Text",
+      lodPh: "Paste factual narrative containing dates…",
+      lodBtn: "Extract List of Dates",
+      lodColDate: "Date",
+      lodColEvent: "Event / Particulars",
+      exportDocx: "Export .docx",
+      exportPdf: "Export A4 PDF",
+      drfTypeLbl: "Select Court Draft",
+      drfDateLbl: "Date",
+      drfCourtLbl: "Court Name / Authority",
+      drfCaseNoLbl: "Case No. / Reference",
+      drfPartiesLbl: "Parties (Petitioner v. Respondent)",
+      drfAdvLbl: "Advocate / Applicant Name",
+      drfApplicantLbl: "Applicant Name (RTI)",
+      drfDetailsLbl: "Reason / Facts / Cheque Details / RTI Queries",
+      drfBtn: "Download Formatted .docx",
+      memTitleLbl: "Document / Memorial Title",
+      memFileLbl: "Upload Rough .docx / .txt / .pdf or Paste Draft",
+      memHint: "Auto-formats to Times New Roman 12pt · 1.5 line spacing · 1-inch margins · Bold centered headings · Dynamic page numbers · Auto Table of Contents with page column.",
+      memBtn: "Format & Download .docx",
+      dryStudentLbl: "Student Name",
+      dryCollegeLbl: "Law College / University",
+      dryChamberLbl: "Chamber / Advocate Mentor",
+      dryPeriodLbl: "Internship Period",
+      dryDateLbl: "Entry Date",
+      dryCourtLbl: "Court / Bench",
+      dryCaseLbl: "Case No. & Parties",
+      dryLearnLbl: "Key Learning / Observation",
+      dryAddBtn: "+ Add Daily Entry",
+      dryExportBtn: "Export College Submission PDF",
+      dryClearBtn: "Clear Saved Entries",
+      dryHint: "Student profile & entries are saved privately in your browser's local storage (zero server retention).",
+      dryColDate: "Date",
+      dryColCourt: "Court / Bench",
+      dryColCase: "Case No. & Parties",
+      dryColLearn: "Key Learning",
+      dryEmpty: "No entries logged yet. Add your first daily observation above.",
+      retryBtn: "Retry",
     },
     hi: {
       brandSub: "भारतीय न्यायालय ई-फाइलिंग एवं दस्तावेज़ डेस्क",
+      privacyBanner: "🔒 ज़ीरो-रिटेंशन गोपनीयता: PDF आपके ब्राउज़र में ही प्रोसेस होती है। AI/एक्सपोर्ट की अस्थायी फाइलें तुरंत स्थायी रूप से मिट जाती हैं।",
       tabFiling: "ई-फाइलिंग डेस्क",
       tabJudgments: "⚖️ निर्णय खोजक",
       tabIntern: "🎓 इंटर्न व छात्र डेस्क",
-      internHeading: "इंटर्न एवं कानून छात्र डेस्क",
-      internDesc: "भारतीय विधि छात्रों और कोर्ट इंटर्न के लिए 6 व्यावहारिक, वॉटरमार्क-मुक्त उपकरण। अपलोड फाइलें तुरंत स्थायी रूप से हटाई जाती हैं।",
+      uploadHeading: "कोर्ट-रेडी ई-फाइलिंग PDF तैयार करें",
+      uploadDesc: "लोकल PDF इंजन लोड हो रहा है…",
+      pricingBar: "निःशुल्क लॉन्च बीटा — ज़ीरो स्टोरेज, असीमित ट्रायल",
+      footerNote: "अधिवक्ताओं व कोर्ट क्लर्कों के लिए · सख्त ज़ीरो-रिटेंशन सुरक्षा",
+      // Judgment Finder
       jdgHeading: "निर्णय खोजक एवं केस लॉ संकलन",
-      jdgDesc: "केस के तथ्यों या सीधे नाम/साइटेशन से सत्यापित भारतीय निर्णय खोजें। सारांश केवल प्राप्त अंशों पर आधारित हैं।",
+      jdgDesc: "Gemini Search Grounding और हमारे प्रमुख सुप्रीम कोर्ट संग्रह से केस के तथ्यों या साइटेशन के आधार पर सत्यापित भारतीय निर्णय खोजें।",
       jdgModeFacts: "केस के तथ्यों से",
       jdgModeName: "निर्णय के नाम / साइटेशन से",
+      jdgFactsPh: "जैसे: cheque bounce security cheque 138 NI Act",
+      jdgNamePh: "जैसे: Arnesh Kumar v. State of Bihar",
       jdgSearchBtn: "निर्णय खोजें",
       jdgTryLabel: "उदाहरण:",
-      jdgDisclaimer: "न्यायालय में उद्धृत करने से पहले आधिकारिक स्रोत लिंक से पूर्ण निर्णय पाठ अवश्य सत्यापित करें।",
-      privacyBanner: "🔒 ज़ीरो-रिटेंशन गोपनीयता: डाउनलोड पूरा होते ही आपकी फाइलें सर्वर से स्थायी रूप से मिटा दी जाती हैं।",
-      step1Title: "अपलोड व सेटिंग",
-      step2Title: "समीक्षा व संपादन",
-      step3Title: "डाउनलोड व पुष्टि",
-      uploadHeading: "कोर्ट-रेडी ई-फाइलिंग PDF तैयार करें",
-      uploadDesc: "मोबाइल कैमरे की फोटो या स्कैन PDF अपलोड करें। eMunshi पन्नों को सीधा करता है, छाया हटाता है, क्रम ठीक करता है, डिफेक्ट ऑडिट करता है और भारतीय न्यायालय मानकों के अनुरूप तैयार करता है।",
-      dropTitle: "स्कैन अपलोड करने के लिए टैप करें या फाइलें यहाँ खींचें",
-      dropHint: "JPG, PNG, WEBP और PDF समर्थित · एक से अधिक फाइलें जोड़ें",
-      selectFiles: "फाइलें चुनें",
-      clearFiles: "हटाएँ",
-      courtPresetLabel: "न्यायालय प्रीसेट (1-क्लिक)",
-      scanModeLabel: "स्कैन आउटपुट मोड",
-      modeBW: "कोर्ट मानक B&W",
-      modeColor: "एन्हांस्ड कलर",
-      scanModeHint: "नीली स्याही के हस्ताक्षर और स्टाम्प सुरक्षित रखने के लिए कलर चुनें।",
-      optAutoRotateTitle: "ऑटो-रोटेट और डेस्क्यू",
-      optAutoRotateSub: "तिरछे या उल्टे स्कैन अपने-आप सीधे करें",
-      optRemoveBlanksTitle: "खाली पन्ने ऑटो-रिमूवल",
-      optRemoveBlanksSub: "पीछे के खाली पन्नों को अपने-आप हटाएँ",
-      optAutoSequenceTitle: "AI इंडेक्स रीडर व सीक्वेंसर",
-      optAutoSequenceSub: "इंडेक्स पहचानें और बिखरे पन्ने क्रम में लगाएँ",
-      optOcrTitle: "खोजने योग्य OCR (हिंदी + अंग्रेज़ी)",
-      optOcrSub: "वैकल्पिक eng+hin टेक्स्ट लेयर",
-      processBtn: "प्रोसेस और प्रीव्यू करें (निःशुल्क)",
-      pricingBar: "निःशुल्क लॉन्च बीटा — ज़ीरो स्टोरेज, असीमित ट्रायल",
-      statPages: "तैयार पन्ने",
-      statBlanks: "हटाए खाली पन्ने",
-      statRotated: "ऑटो-रोटेट",
-      pagesHeading: "तैयार पन्ने (क्रम बदलने के लिए खींचें)",
-      pagesSub: "आधार/फ़ोन नंबर/नाम स्थायी रूप से छिपाने के लिए “Redact” दबाएँ। आवश्यकतानुसार Annexure टैग जोड़ें।",
-      exportDocxBtn: "टाइप्ड कॉपी डाउनलोड (.docx)",
-      auditHeading: "प्री-फाइलिंग रजिस्ट्री डिफेक्ट ऑडिट",
-      formattingHeading: "पेजिनेशन व इंडेक्स",
-      stampPageNums: "पेज नंबर लगाएँ",
-      pagePosLabel: "नंबर का स्थान",
-      posTopRight: "ऊपर-दाएँ (मानक)",
-      posBottomCenter: "नीचे-मध्य",
-      skipIndexLabel: "इंडेक्स पेज छोड़ें (बाद से पेज 1 शुरू करें)",
-      reverseIndexLabel: "ऑटो-जेनरेट कोर्ट इंडेक्स पेज (रिवर्स मोड)",
-      caseTitleLabel: "केस शीर्षक / न्यायालय नाम",
-      bookmarksHeading: "PDF बुकमार्क (TOC)",
-      addBookmark: "+ जोड़ें",
-      generateBtn: "अंतिम कोर्ट PDF बनाएँ",
-      startOverBtn: "नया शुरू करें व सत्र मिटाएँ",
-      deletedBadge: "ज़ीरो-रिटेंशन सत्यापित: अस्थायी सर्वर फाइलें स्थायी रूप से हटा दी गईं।",
-      doneHeading: "आपकी कोर्ट-रेडी फाइलिंग तैयार है",
-      whatsappBtn: "WhatsApp पर 1-टाइम लिंक साझा करें",
-      newFilingBtn: "नई फाइलिंग तैयार करें",
-      redactTitle: "स्थायी रिडक्शन टूल",
-      redactHint: "काले बॉक्स बनाने के लिए पन्ने पर खींचें। ये PDF इमेज में स्थायी रूप से लॉक हो जाएँगे।",
-      undoBox: "पिछला हटाएँ",
-      clearBoxes: "सभी हटाएँ",
-      saveRedact: "रिडक्शन लागू करें",
-      footerNote: "अधिवक्ताओं व कोर्ट क्लर्कों के लिए · सख्त ज़ीरो-रिटेंशन सुरक्षा",
+      chip138: "138 NI Act सिक्योरिटी चेक",
+      chip438: "अग्रिम ज़मानत (धारा 438)",
+      jdgDisclaimer: "न्यायालय में उद्धृत करने से पहले आधिकारिक न्यायालय रिकॉर्ड से पूर्ण निर्णय पाठ अवश्य सत्यापित करें।",
+      jdgPdfBtn: "क्लीन A4 PDF डाउनलोड करें",
+      jdgEmptyTitle: "भारतीय केस लॉ खोजें",
+      jdgEmptySub: "ऊपर केस के तथ्य या निर्णय का नाम/साइटेशन लिखें, या उदाहरण चिप पर टैप करें।",
+      jdgNoMatchTitle: "कोई मिलता-जुलता निर्णय नहीं मिला",
+      jdgNoMatchSub: "“438 CrPC”, “138 NI Act”, “498A” जैसे व्यापक शब्द आज़माएँ।",
+      // Intern Desk
+      internHeading: "इंटर्न एवं कानून छात्र डेस्क",
+      internDesc: "भारतीय विधि छात्रों और कोर्ट इंटर्न के लिए 6 व्यावहारिक, वॉटरमार्क-मुक्त उपकरण। अपलोड फाइलें तुरंत स्थायी रूप से हटाई जाती हैं।",
+      subBrief: "केस ब्रीफ",
+      subLaw: "IPC/CrPC/IEA ↔ BNS/BNSS/BSA",
+      subDates: "तिथियों की सूची",
+      subDrafts: "इंटर्न ड्राफ्ट (.docx)",
+      subMemorial: "मूट फॉर्मेटर",
+      subDiary: "इंटर्नशिप डायरी",
+      cbLabel: "निर्णय PDF / TXT अपलोड करें या टेक्स्ट पेस्ट करें",
+      cbPh: "निर्णय का अंश या पूरा पाठ यहाँ पेस्ट करें…",
+      cbBtn: "केस ब्रीफ बनाएँ",
+      lawPh: "जैसे: 420 IPC, 438 CrPC, 65B IEA, 318 BNS, मानहानि",
+      lawBtn: "धारा बदलें",
+      lawQuick: "त्वरित खोज:",
+      lawColOld: "पुराना कानून (IPC/CrPC/IEA)",
+      lawColNew: "नया कानून (BNS/BNSS/BSA)",
+      lawColTopic: "विषय",
+      lawColChange: "मुख्य बदलाव",
+      lawEmpty: "कोई मिलती धारा नहीं मिली। जैसे “420 IPC”, “438 CrPC”, “65B IEA” या “318 BNS” आज़माएँ।",
+      lodTitleLbl: "केस / मामले का शीर्षक (वैकल्पिक)",
+      lodTitlePh: "जैसे: ABC बनाम दिल्ली राज्य",
+      lodFileLbl: "FIR / याचिका PDF अपलोड करें या टेक्स्ट पेस्ट करें",
+      lodPh: "तिथियों सहित तथ्यात्मक विवरण पेस्ट करें…",
+      lodBtn: "तिथियों की सूची निकालें",
+      lodColDate: "तिथि",
+      lodColEvent: "घटना / विवरण",
+      exportDocx: ".docx डाउनलोड",
+      exportPdf: "A4 PDF डाउनलोड",
+      drfTypeLbl: "कोर्ट ड्राफ्ट चुनें",
+      drfDateLbl: "तिथि",
+      drfCourtLbl: "न्यायालय / प्राधिकरण का नाम",
+      drfCaseNoLbl: "केस संख्या / संदर्भ",
+      drfPartiesLbl: "पक्षकार (याचिकाकर्ता बनाम प्रत्यर्थी)",
+      drfAdvLbl: "अधिवक्ता / आवेदक का नाम",
+      drfApplicantLbl: "आवेदक का नाम (RTI)",
+      drfDetailsLbl: "कारण / तथ्य / चेक विवरण / RTI प्रश्न",
+      drfBtn: "फॉर्मेटेड .docx डाउनलोड करें",
+      memTitleLbl: "दस्तावेज़ / मेमोरियल शीर्षक",
+      memFileLbl: "कच्ची .docx / .txt / .pdf अपलोड या टेक्स्ट पेस्ट करें",
+      memHint: "Times New Roman 12pt · 1.5 लाइन स्पेसिंग · 1-इंच मार्जिन · बोल्ड शीर्षक · पेज नंबर · पेज कॉलम सहित विषय-सूची।",
+      memBtn: "फॉर्मेट करें व .docx डाउनलोड करें",
+      dryStudentLbl: "छात्र का नाम",
+      dryCollegeLbl: "लॉ कॉलेज / विश्वविद्यालय",
+      dryChamberLbl: "चैंबर / मार्गदर्शक अधिवक्ता",
+      dryPeriodLbl: "इंटर्नशिप अवधि",
+      dryDateLbl: "प्रविष्टि तिथि",
+      dryCourtLbl: "न्यायालय / पीठ",
+      dryCaseLbl: "केस संख्या व पक्षकार",
+      dryLearnLbl: "मुख्य सीख / अवलोकन",
+      dryAddBtn: "+ दैनिक प्रविष्टि जोड़ें",
+      dryExportBtn: "कॉलेज सबमिशन PDF डाउनलोड करें",
+      dryClearBtn: "सहेजी प्रविष्टियाँ मिटाएँ",
+      dryHint: "छात्र विवरण व प्रविष्टियाँ केवल आपके ब्राउज़र में निजी रूप से सहेजी जाती हैं।",
+      dryColDate: "तिथि",
+      dryColCourt: "न्यायालय / पीठ",
+      dryColCase: "केस संख्या व पक्षकार",
+      dryColLearn: "मुख्य सीख",
+      dryEmpty: "अभी कोई प्रविष्टि नहीं है। ऊपर अपनी पहली दैनिक टिप्पणी जोड़ें।",
+      retryBtn: "पुनः प्रयास करें",
     },
   };
 
   const state = {
     lang: "en",
-    files: [],
-    presets: {},
-    colorMode: "bw",
-    jobId: null,
-    pages: [],
-    bookmarks: [],
-    autoIndexRows: [],
-    indexPageId: null,
-    annexureStamps: {},
-    redactions: {}, // { page_id: [{x,y,w,h}] }
-    enableOcr: false,
-    dragSrcIndex: null,
-    activeRedactPageId: null,
-    tempRedactBoxes: [],
-    redactImg: null,
     jdgMode: "facts",
     jdgResults: [],
     lastBrief: null,
@@ -181,9 +206,21 @@
     lastLawQuery: null,
   };
 
-  const API_TIMEOUT_MS = 30000;
-
   const $ = (id) => document.getElementById(id);
+
+  function t(key) {
+    const dict = I18N[state.lang] || I18N.en;
+    return dict[key] || I18N.en[key] || key;
+  }
+
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
   function debounce(fn, waitMs = 300) {
     let timer = null;
@@ -224,7 +261,9 @@
     } catch (err) {
       if (err && err.name === "AbortError") {
         const tErr = new Error(
-          "The server took too long to respond (Render free tier may be waking up). Please click Retry."
+          state.lang === "hi"
+            ? "सर्वर से उत्तर आने में समय लग रहा है (Render फ्री-टियर जाग रहा हो सकता है)। कृपया पुनः प्रयास करें।"
+            : "The server took too long to respond (Render free tier may be waking up). Please click Retry."
         );
         tErr.isTimeout = true;
         throw tErr;
@@ -232,7 +271,9 @@
       if (err && err.isRateLimit) throw err;
       if (err instanceof TypeError) {
         const nErr = new Error(
-          "Unable to reach the server right now (it may be waking up or offline). Please click Retry."
+          state.lang === "hi"
+            ? "सर्वर से संपर्क नहीं हो पाया। कृपया इंटरनेट जाँचें या पुनः प्रयास करें।"
+            : "Unable to reach the server right now (it may be waking up or offline). Please click Retry."
         );
         nErr.isNetwork = true;
         throw nErr;
@@ -262,7 +303,7 @@
       const rBtn = document.createElement("button");
       rBtn.type = "button";
       rBtn.className = "btn btn-secondary btn-xs retry-btn";
-      rBtn.textContent = "Retry";
+      rBtn.textContent = t("retryBtn");
       rBtn.addEventListener("click", () => {
         showNotice("");
         onRetry();
@@ -271,6 +312,64 @@
     }
     el.appendChild(row);
     el.classList.remove("hidden");
+  }
+
+  function showInlineNoticeWithRetry(el, msg, onRetry) {
+    if (!el) return;
+    el.innerHTML = "";
+    const row = document.createElement("div");
+    row.className = "notice-row";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    row.appendChild(span);
+    if (typeof onRetry === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-secondary btn-xs retry-btn";
+      btn.textContent = t("retryBtn");
+      btn.addEventListener("click", onRetry);
+      row.appendChild(btn);
+    }
+    el.appendChild(row);
+    el.classList.remove("hidden");
+  }
+
+  function applyLanguage(lang, persist = true) {
+    state.lang = lang === "hi" ? "hi" : "en";
+    window.eMunshiLang = state.lang;
+    document.documentElement.lang = state.lang;
+    if (persist) {
+      try { localStorage.setItem(LANG_STORAGE_KEY, state.lang); } catch (_) {}
+    }
+
+    document.querySelectorAll(".lang-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.lang === state.lang);
+    });
+    document.querySelectorAll("[data-i18n]").forEach((node) => {
+      const key = node.dataset.i18n;
+      const val = t(key);
+      if (val) node.innerHTML = val;
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+      const key = node.dataset.i18nPlaceholder;
+      const val = t(key);
+      if (val) node.placeholder = val;
+    });
+
+    // Update dynamic placeholders/labels
+    setJudgmentMode(state.jdgMode);
+    updateDraftFieldLabels();
+    if (!state.jdgResults.length) {
+      const listEl = $("jdgResultsList");
+      if (listEl && (!listEl.children.length || listEl.querySelector(".empty-state"))) {
+        listEl.innerHTML = `<div class="empty-state"><div class="empty-title">${escapeHtml(t("jdgEmptyTitle"))}</div><div class="empty-sub">${escapeHtml(t("jdgEmptySub"))}</div></div>`;
+      }
+    } else {
+      renderJudgmentResults(state.jdgResults);
+    }
+    renderDiaryTable();
+
+    window.dispatchEvent(new CustomEvent("emunshi:langchange", { detail: { lang: state.lang } }));
   }
 
   function renderJudgmentSkeletons(count = 3) {
@@ -301,85 +400,25 @@
       .join("");
   }
 
-  function showInlineNoticeWithRetry(el, msg, onRetry) {
-    if (!el) return;
-    el.innerHTML = "";
-    const row = document.createElement("div");
-    row.className = "notice-row";
-    const span = document.createElement("span");
-    span.textContent = msg;
-    row.appendChild(span);
-    if (typeof onRetry === "function") {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-secondary btn-xs retry-btn";
-      btn.textContent = "Retry";
-      btn.addEventListener("click", onRetry);
-      row.appendChild(btn);
-    }
-    el.appendChild(row);
-    el.classList.remove("hidden");
+  function triggerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
-  function applyLanguage(lang) {
-    state.lang = lang;
-    document.querySelectorAll(".lang-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.lang === lang);
-    });
-    const dict = I18N[lang] || I18N.en;
-    document.querySelectorAll("[data-i18n]").forEach((node) => {
-      const key = node.dataset.i18n;
-      if (dict[key]) node.innerHTML = dict[key];
-    });
-    updatePresetNote();
-  }
-
-  function setActiveStep(step) {
-    $("step1Section").classList.toggle("hidden", step !== 1);
-    $("step2Section").classList.toggle("hidden", step !== 2);
-    $("step3Section").classList.toggle("hidden", step !== 3);
-
-    $("navStep1").className = "step-item" + (step === 1 ? " active" : step > 1 ? " done" : "");
-    $("navStep2").className = "step-item" + (step === 2 ? " active" : step > 2 ? " done" : "");
-    $("navStep3").className = "step-item" + (step === 3 ? " active" : "");
-    $("navStep2").disabled = !state.jobId || step === 3;
-    $("navStep3").disabled = step !== 3;
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  function updatePresetNote() {
-    const sel = $("presetSelect");
-    const note = $("presetNote");
-    const pos = $("paginationPosSelect");
-    if (!sel) return;
-    const p = state.presets[sel.value];
-    if (!p) return;
-    if (note) note.textContent = state.lang === "hi" ? p.note_hi : p.note_en;
-    if (pos) pos.value = p.pagination_pos || "top-right";
-  }
-
-  async function loadHealthAndPresets() {
+  // ---------- Health Check ----------
+  async function loadHealth() {
     const dot = $("aiStatusDot");
     const txt = $("aiStatusText");
     try {
       const res = await apiFetch(`${API_BASE}/api/health`, {}, 15000);
       if (!res.ok) return;
       const data = await res.json();
-      const select = $("presetSelect");
-      (data.presets || []).forEach((p) => {
-        state.presets[p.id] = p;
-      });
-      if (select) {
-        select.innerHTML = "";
-        (data.presets || []).forEach((p) => {
-          const opt = document.createElement("option");
-          opt.value = p.id;
-          opt.textContent = p.label_en;
-          select.appendChild(opt);
-        });
-        updatePresetNote();
-      }
-
       if (dot && txt) {
         dot.classList.remove("ok", "fallback");
         if (data.ai && data.ai.configured) {
@@ -399,536 +438,7 @@
     }
   }
 
-  function renderSelectedFiles() {
-    const wrap = $("selectedFilesWrap");
-    const list = $("selectedFilesList");
-    const btnClear = $("btnClearFiles");
-    const btnProcess = $("btnProcess");
-
-    if (!state.files.length) {
-      wrap.classList.add("hidden");
-      btnClear.hidden = true;
-      btnProcess.disabled = true;
-      return;
-    }
-
-    wrap.classList.remove("hidden");
-    btnClear.hidden = false;
-    btnProcess.disabled = false;
-    $("selectedFilesCount").textContent = `${state.files.length} file(s) selected`;
-    list.innerHTML = "";
-    state.files.forEach((file) => {
-      const li = document.createElement("li");
-      const sizeKb = Math.max(1, Math.round(file.size / 1024));
-      const sizeStr = sizeKb > 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
-      li.innerHTML = `<span>${escapeHtml(file.name)}</span><span>${sizeStr}</span>`;
-      list.appendChild(li);
-    });
-  }
-
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function addFiles(fileList) {
-    const allowed = [".jpg", ".jpeg", ".png", ".webp", ".pdf"];
-    Array.from(fileList || []).forEach((f) => {
-      const lower = f.name.toLowerCase();
-      if (allowed.some((ext) => lower.endsWith(ext))) {
-        state.files.push(f);
-      }
-    });
-    renderSelectedFiles();
-    showNotice("");
-  }
-
-  // ---------- Step 1: Process & Preview ----------
-  async function runProcess() {
-    if (!state.files.length) return;
-    showNotice("");
-    const btn = $("btnProcess");
-    const spin = $("processSpinner");
-    btn.disabled = true;
-    spin.classList.remove("hidden");
-
-    const form = new FormData();
-    state.files.forEach((f) => form.append("files", f));
-    form.append("preset_id", $("presetSelect").value);
-    form.append("color_mode", state.colorMode);
-    form.append("auto_rotate", $("optAutoRotate").checked ? "true" : "false");
-    form.append("remove_blanks", $("optRemoveBlanks").checked ? "true" : "false");
-    form.append("auto_sequence", $("optAutoSequence").checked ? "true" : "false");
-    state.enableOcr = $("optEnableOcr").checked;
-    form.append("enable_ocr", state.enableOcr ? "true" : "false");
-
-    try {
-      const res = await apiFetch(`${API_BASE}/api/process`, { method: "POST", body: form });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Failed to process files.");
-      }
-
-      state.jobId = data.job_id;
-      state.pages = data.pages || [];
-      state.bookmarks = (data.ai && data.ai.bookmarks) ? data.ai.bookmarks : [];
-      state.autoIndexRows = (data.ai && data.ai.auto_index_rows) ? data.ai.auto_index_rows : [];
-      state.indexPageId = (data.ai && data.ai.index_page_id) || null;
-      state.annexureStamps = {};
-      state.redactions = {};
-
-      // Populate stats
-      $("statPages").textContent = String(data.stats.total_pages);
-      $("statBlanks").textContent = String(data.stats.removed_blanks);
-      $("statRotated").textContent = String(data.stats.rotated_pages);
-      $("statPreset").textContent = `${data.preset.dpi} DPI`;
-      $("statLimit").textContent = `${data.preset.max_mb} MB Max`;
-
-      // OCR notice
-      const ocrBar = $("ocrNoticeBar");
-      if (data.ocr_notice && state.enableOcr) {
-        ocrBar.textContent = data.ocr_notice;
-        ocrBar.classList.remove("hidden");
-      } else {
-        ocrBar.classList.add("hidden");
-      }
-
-      // AI Audit Summary
-      const badge = $("aiBadge");
-      if (data.ai && data.ai.ai_used) {
-        badge.textContent = "Gemini 2.5";
-        badge.classList.add("ai");
-      } else {
-        badge.textContent = "Local";
-        badge.classList.remove("ai");
-      }
-      $("aiSummaryText").textContent = (data.ai && data.ai.summary) || "";
-
-      // Keep Auto-Index and Pagination OFF by default (user opts in explicitly)
-      const autoIdxToggle = $("optGenerateIndex");
-      autoIdxToggle.checked = false;
-      $("caseTitleWrap").classList.add("hidden");
-      $("optPagination").checked = false;
-
-      renderAuditList((data.ai && data.ai.defect_warnings) || [], (data.ai && data.ai.missing_annexures) || []);
-      renderPagesGrid();
-      renderBookmarks();
-      setActiveStep(2);
-    } catch (err) {
-      showNotice(err.message || "Error processing uploaded documents.", "error");
-    } finally {
-      btn.disabled = false;
-      spin.classList.add("hidden");
-    }
-  }
-
-  function renderAuditList(warnings, missingAnnexures) {
-    const ul = $("auditList");
-    ul.innerHTML = "";
-
-    if (missingAnnexures && missingAnnexures.length) {
-      const li = document.createElement("li");
-      li.className = "audit-item error";
-      li.textContent = `Missing Annexures cited in Index: ${missingAnnexures.join(", ")}`;
-      ul.appendChild(li);
-    }
-
-    if (!warnings.length && (!missingAnnexures || !missingAnnexures.length)) {
-      const li = document.createElement("li");
-      li.className = "audit-item ok";
-      li.textContent = "No major registry defects flagged. Ready for final generation.";
-      ul.appendChild(li);
-      return;
-    }
-
-    warnings.forEach((w) => {
-      const li = document.createElement("li");
-      const sev = w.severity === "error" ? "error" : w.severity === "warning" ? "warning" : "";
-      li.className = `audit-item ${sev}`;
-      li.textContent = w.message;
-      ul.appendChild(li);
-    });
-  }
-
-  function renderPagesGrid() {
-    const grid = $("pagesGrid");
-    grid.innerHTML = "";
-
-    state.pages.forEach((p, idx) => {
-      const card = document.createElement("div");
-      card.className = "page-card";
-      card.draggable = true;
-      card.dataset.index = String(idx);
-
-      const redactCount = (state.redactions[p.page_id] || []).length;
-      const flags = [];
-      if (p.is_digital_pdf) flags.push(`<span class="flag-chip">1:1 PDF</span>`);
-      if (p.page_id === state.indexPageId) flags.push(`<span class="flag-chip">INDEX</span>`);
-      if (p.rotation_applied) flags.push(`<span class="flag-chip">↻ ${p.rotation_applied}°</span>`);
-      if (p.is_dim) flags.push(`<span class="flag-chip warn">DIM</span>`);
-      if (p.is_blurry) flags.push(`<span class="flag-chip warn">BLUR</span>`);
-      if (redactCount > 0) flags.push(`<span class="flag-chip redact">${redactCount} REDACTED</span>`);
-
-      const annexVal = state.annexureStamps[p.page_id] || "";
-
-      card.innerHTML = `
-        <div class="page-thumb-wrap">
-          <img src="${p.thumbnail}" alt="Page ${idx + 1}" />
-          <span class="page-num-tag">#${idx + 1}</span>
-          <div class="page-flags">${flags.join("")}</div>
-        </div>
-        <div class="page-meta-name" title="${escapeHtml(p.source_name)}">${escapeHtml(p.source_name)}</div>
-        <div class="page-controls">
-          <input type="text" class="annex-input" placeholder="Annexure (e.g. P-1)" value="${escapeHtml(annexVal)}" data-pid="${p.page_id}" />
-          <div class="page-btn-row">
-            <button type="button" class="btn btn-secondary btn-xs btn-redact" data-pid="${p.page_id}">Redact</button>
-            <button type="button" class="btn btn-ghost btn-xs btn-remove-page" data-idx="${idx}" title="Remove page">✕</button>
-          </div>
-        </div>
-      `;
-
-      // Drag and drop handlers
-      card.addEventListener("dragstart", (e) => {
-        state.dragSrcIndex = idx;
-        card.classList.add("dragging");
-        e.dataTransfer.effectAllowed = "move";
-      });
-      card.addEventListener("dragend", () => {
-        card.classList.remove("dragging");
-        document.querySelectorAll(".page-card").forEach((c) => c.classList.remove("drag-over"));
-      });
-      card.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        card.classList.add("drag-over");
-      });
-      card.addEventListener("dragleave", () => {
-        card.classList.remove("drag-over");
-      });
-      card.addEventListener("drop", (e) => {
-        e.preventDefault();
-        card.classList.remove("drag-over");
-        if (state.dragSrcIndex === null || state.dragSrcIndex === idx) return;
-        const moved = state.pages.splice(state.dragSrcIndex, 1)[0];
-        state.pages.splice(idx, 0, moved);
-        state.dragSrcIndex = null;
-        renderPagesGrid();
-      });
-
-      grid.appendChild(card);
-    });
-
-    grid.querySelectorAll(".annex-input").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const val = inp.value.trim();
-        if (val) state.annexureStamps[inp.dataset.pid] = val;
-        else delete state.annexureStamps[inp.dataset.pid];
-      });
-    });
-
-    grid.querySelectorAll(".btn-redact").forEach((btn) => {
-      btn.addEventListener("click", () => openRedactionModal(btn.dataset.pid));
-    });
-
-    grid.querySelectorAll(".btn-remove-page").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (state.pages.length <= 1) {
-          showNotice("At least one page must remain in the filing bundle.", "info");
-          return;
-        }
-        const i = Number(btn.dataset.idx);
-        state.pages.splice(i, 1);
-        $("statPages").textContent = String(state.pages.length);
-        renderPagesGrid();
-      });
-    });
-  }
-
-  function renderBookmarks() {
-    const wrap = $("bookmarksList");
-    wrap.innerHTML = "";
-    if (!state.bookmarks.length) {
-      wrap.innerHTML = `<div class="field-hint">No bookmarks added yet.</div>`;
-      return;
-    }
-
-    state.bookmarks.forEach((bm, idx) => {
-      const row = document.createElement("div");
-      row.className = "bm-row";
-      row.innerHTML = `
-        <input type="text" value="${escapeHtml(bm.title)}" data-idx="${idx}" class="bm-title" placeholder="Section title" />
-        <input type="number" min="1" max="${Math.max(1, state.pages.length)}" value="${bm.page_index + 1}" data-idx="${idx}" class="bm-page" title="Page number" />
-        <button type="button" class="btn btn-ghost btn-xs bm-del" data-idx="${idx}">✕</button>
-      `;
-      wrap.appendChild(row);
-    });
-
-    wrap.querySelectorAll(".bm-title").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        state.bookmarks[Number(inp.dataset.idx)].title = inp.value;
-      });
-    });
-    wrap.querySelectorAll(".bm-page").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const pg = Math.max(1, Math.min(state.pages.length, Number(inp.value) || 1));
-        state.bookmarks[Number(inp.dataset.idx)].page_index = pg - 1;
-      });
-    });
-    wrap.querySelectorAll(".bm-del").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.bookmarks.splice(Number(btn.dataset.idx), 1);
-        renderBookmarks();
-      });
-    });
-  }
-
-  // ---------- Redaction Canvas Tool ----------
-  function openRedactionModal(pageId) {
-    const page = state.pages.find((p) => p.page_id === pageId);
-    if (!page) return;
-    state.activeRedactPageId = pageId;
-    state.tempRedactBoxes = [...(state.redactions[pageId] || [])];
-
-    const img = new Image();
-    img.onload = () => {
-      state.redactImg = img;
-      const canvas = $("redactCanvas");
-      const maxW = 660;
-      const scale = Math.min(1, maxW / img.width);
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      drawRedactCanvas();
-      $("redactionModal").classList.remove("hidden");
-    };
-    img.src = page.preview_image || page.thumbnail;
-  }
-
-  function drawRedactCanvas(previewBox = null) {
-    const canvas = $("redactCanvas");
-    const ctx = canvas.getContext("2d");
-    if (!state.redactImg) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(state.redactImg, 0, 0, canvas.width, canvas.height);
-
-    ctx.fillStyle = "#000000";
-    state.tempRedactBoxes.forEach((b) => {
-      ctx.fillRect(b.x * canvas.width, b.y * canvas.height, b.w * canvas.width, b.h * canvas.height);
-    });
-    if (previewBox) {
-      ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-      ctx.fillRect(
-        previewBox.x * canvas.width,
-        previewBox.y * canvas.height,
-        previewBox.w * canvas.width,
-        previewBox.h * canvas.height
-      );
-    }
-    $("redactCountLabel").textContent = `${state.tempRedactBoxes.length} box(es) drawn`;
-  }
-
-  function bindRedactCanvasEvents() {
-    const canvas = $("redactCanvas");
-    let startPt = null;
-
-    const getNorm = (clientX, clientY) => {
-      const rect = canvas.getBoundingClientRect();
-      return {
-        x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-        y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
-      };
-    };
-
-    const startDraw = (cx, cy) => {
-      startPt = getNorm(cx, cy);
-    };
-    const moveDraw = (cx, cy) => {
-      if (!startPt) return;
-      const cur = getNorm(cx, cy);
-      drawRedactCanvas({
-        x: Math.min(startPt.x, cur.x),
-        y: Math.min(startPt.y, cur.y),
-        w: Math.abs(cur.x - startPt.x),
-        h: Math.abs(cur.y - startPt.y),
-      });
-    };
-    const endDraw = (cx, cy) => {
-      if (!startPt) return;
-      const cur = getNorm(cx, cy);
-      const box = {
-        x: Math.min(startPt.x, cur.x),
-        y: Math.min(startPt.y, cur.y),
-        w: Math.abs(cur.x - startPt.x),
-        h: Math.abs(cur.y - startPt.y),
-      };
-      if (box.w > 0.01 && box.h > 0.01) {
-        state.tempRedactBoxes.push(box);
-      }
-      startPt = null;
-      drawRedactCanvas();
-    };
-
-    canvas.addEventListener("mousedown", (e) => startDraw(e.clientX, e.clientY));
-    window.addEventListener("mousemove", (e) => moveDraw(e.clientX, e.clientY));
-    window.addEventListener("mouseup", (e) => endDraw(e.clientX, e.clientY));
-
-    canvas.addEventListener("touchstart", (e) => {
-      e.preventDefault();
-      const t = e.touches[0];
-      startDraw(t.clientX, t.clientY);
-    }, { passive: false });
-    canvas.addEventListener("touchmove", (e) => {
-      e.preventDefault();
-      const t = e.touches[0];
-      moveDraw(t.clientX, t.clientY);
-    }, { passive: false });
-    canvas.addEventListener("touchend", (e) => {
-      const t = e.changedTouches[0];
-      endDraw(t.clientX, t.clientY);
-    });
-  }
-
-  // ---------- Export Typed Copy (.docx) ----------
-  async function exportTypedCopyDocx() {
-    if (!state.jobId) return;
-    showNotice("Generating True Typed Copy (.docx)…", "info");
-    try {
-      const res = await apiFetch(`${API_BASE}/api/export-docx`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          job_id: state.jobId,
-          page_ids: state.pages.map((p) => p.page_id),
-          only_dim_pages: false,
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Failed to export .docx");
-      }
-      const blob = await res.blob();
-      triggerDownload(blob, "eMunshi_True_Typed_Copy.docx");
-      showNotice("True Typed Copy (.docx) downloaded.", "info");
-    } catch (err) {
-      showNotice(err.message, "error");
-    }
-  }
-
-  // ---------- Step 3: Generate Final Court PDF / ZIP ----------
-  async function generateFinalPdf() {
-    if (!state.jobId) return;
-    showNotice("");
-    const btn = $("btnGenerate");
-    const spin = $("generateSpinner");
-    btn.disabled = true;
-    spin.classList.remove("hidden");
-
-    const annexFormatted = {};
-    Object.entries(state.annexureStamps).forEach(([pid, val]) => {
-      const clean = val.trim();
-      if (!clean) return;
-      annexFormatted[pid] = /^annexure/i.test(clean) ? clean.toUpperCase() : `ANNEXURE ${clean.toUpperCase()}`;
-    });
-
-    const payload = {
-      job_id: state.jobId,
-      preset_id: $("presetSelect").value,
-      color_mode: state.colorMode,
-      page_order: state.pages.map((p) => p.page_id),
-      bookmarks: state.bookmarks.map((b) => ({
-        title: b.title,
-        page_index: b.page_index,
-        level: b.level || 1,
-      })),
-      enable_pagination: $("optPagination").checked,
-      pagination_pos: $("paginationPosSelect").value,
-      skip_index_pagination: $("optSkipIndex").checked,
-      index_page_id: state.indexPageId,
-      generate_auto_index: $("optGenerateIndex").checked,
-      case_title: $("caseTitleInput").value.trim() || "BEFORE THE HON'BLE COURT",
-      auto_index_rows: state.autoIndexRows,
-      annexure_stamps: annexFormatted,
-      redactions: state.redactions,
-      enable_ocr: state.enableOcr,
-    };
-
-    try {
-      const res = await apiFetch(`${API_BASE}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Final PDF generation failed.");
-      }
-
-      const deletedFlag = res.headers.get("X-Zero-Retention-Deleted");
-      const deletedTs = res.headers.get("X-Deletion-Timestamp");
-      const volCount = Number(res.headers.get("X-Volume-Count") || "1");
-      const sizeMb = res.headers.get("X-File-Size-MB") || "";
-
-      const disposition = res.headers.get("Content-Disposition") || "";
-      const match = disposition.match(/filename="?([^"]+)"?/i);
-      const filename = match ? match[1] : volCount > 1 ? "eMunshi_Court_Filing_Volumes.zip" : "eMunshi_Court_Filing.pdf";
-
-      const blob = await res.blob();
-      triggerDownload(blob, filename);
-
-      // Update Instant Deletion Confirmation badge
-      if (deletedFlag === "true") {
-        const tsText = deletedTs ? ` (${new Date(deletedTs).toLocaleTimeString()})` : "";
-        $("deletionBadgeText").textContent =
-          state.lang === "hi"
-            ? `ज़ीरो-रिटेंशन सत्यापित: अस्थायी सर्वर फाइलें स्थायी रूप से मिटा दी गईं${tsText}।`
-            : `Zero-Retention Confirmed: Temporary server files permanently deleted${tsText}.`;
-      }
-
-      $("doneMeta").textContent =
-        volCount > 1
-          ? `${filename} (${volCount} split volumes · ${sizeMb} MB total) downloaded successfully.`
-          : `${filename} (${sizeMb ? sizeMb + " MB · " : ""}A4 Court-Ready PDF) downloaded successfully.`;
-
-      state.jobId = null;
-      setActiveStep(3);
-    } catch (err) {
-      showNotice(err.message || "Error generating final PDF.", "error");
-    } finally {
-      btn.disabled = false;
-      spin.classList.add("hidden");
-    }
-  }
-
-  function triggerDownload(blob, filename) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-  }
-
-  async function wipeAndReset() {
-    if (state.jobId) {
-      try {
-        await apiFetch(`${API_BASE}/api/job/${state.jobId}`, { method: "DELETE" }, 10000);
-      } catch (_) {}
-    }
-    state.jobId = null;
-    state.files = [];
-    state.pages = [];
-    state.bookmarks = [];
-    state.annexureStamps = {};
-    state.redactions = {};
-    $("fileInput").value = "";
-    renderSelectedFiles();
-    showNotice("");
-    setActiveStep(1);
-  }
-
+  // ---------- Primary Tab Switching ----------
   function switchMainTab(tab) {
     const isJdg = tab === "judgments";
     const isInt = tab === "intern";
@@ -936,31 +446,18 @@
     $("tabFilingDesk").classList.toggle("active", isFile);
     $("tabJudgmentFinder").classList.toggle("active", isJdg);
     $("tabInternDesk").classList.toggle("active", isInt);
-    $("filingStepper").classList.toggle("hidden", !isFile);
+    $("step1Section").classList.toggle("hidden", !isFile);
     $("judgmentsSection").classList.toggle("hidden", !isJdg);
     $("internSection").classList.toggle("hidden", !isInt);
-    if (!isFile) {
-      $("step1Section").classList.add("hidden");
-      $("step2Section").classList.add("hidden");
-      $("step3Section").classList.add("hidden");
-      if (isInt && !state.lawLoadedOnce) {
-        state.lawLoadedOnce = true;
-        runLawConvert();
-      }
-    } else {
-      setActiveStep(state.jobId ? 2 : 1);
-    }
     showNotice("");
   }
 
+  // ---------- Judgment Finder ----------
   function setJudgmentMode(mode) {
     state.jdgMode = mode === "name" ? "name" : "facts";
     $("jdgModeFacts").classList.toggle("active", state.jdgMode === "facts");
     $("jdgModeName").classList.toggle("active", state.jdgMode === "name");
-    $("jdgQueryInput").placeholder =
-      state.jdgMode === "name"
-        ? "e.g., Arnesh Kumar v. State of Bihar"
-        : "e.g., cheque bounce security cheque defence 138 NI Act";
+    $("jdgQueryInput").placeholder = state.jdgMode === "name" ? t("jdgNamePh") : t("jdgFactsPh");
   }
 
   async function runJudgmentSearch(e) {
@@ -970,7 +467,7 @@
     const metaBar = $("jdgMetaBar");
     const listEl = $("jdgResultsList");
     if (!query) {
-      listEl.innerHTML = `<div class="empty-state"><div class="empty-title">Search Indian Case Law</div><div class="empty-sub">Enter brief case facts (e.g., “138 NI Act security cheque”) or a citation / party name above.</div></div>`;
+      listEl.innerHTML = `<div class="empty-state"><div class="empty-title">${escapeHtml(t("jdgEmptyTitle"))}</div><div class="empty-sub">${escapeHtml(t("jdgEmptySub"))}</div></div>`;
       noticeBar.classList.add("hidden");
       metaBar.classList.add("hidden");
       return;
@@ -978,7 +475,6 @@
 
     const btn = $("btnSearchJudgments");
     const spin = $("jdgSpinner");
-
     btn.disabled = true;
     spin.classList.remove("hidden");
     noticeBar.classList.add("hidden");
@@ -992,9 +488,7 @@
         body: JSON.stringify({ query, mode: state.jdgMode }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Search failed.");
-      }
+      if (!res.ok) throw new Error(data.detail || "Search failed.");
 
       state.jdgResults = data.results || [];
       if (data.engine === "gemini_grounded") {
@@ -1009,15 +503,10 @@
         noticeBar.textContent = data.notice;
         noticeBar.classList.remove("hidden");
       }
-
       renderJudgmentResults(state.jdgResults);
     } catch (err) {
       listEl.innerHTML = "";
-      showInlineNoticeWithRetry(
-        noticeBar,
-        err.message || "Could not complete judgment search.",
-        () => runJudgmentSearch()
-      );
+      showInlineNoticeWithRetry(noticeBar, err.message || "Could not complete judgment search.", () => runJudgmentSearch());
     } finally {
       btn.disabled = false;
       spin.classList.add("hidden");
@@ -1028,7 +517,7 @@
     const listEl = $("jdgResultsList");
     listEl.innerHTML = "";
     if (!results.length) {
-      listEl.innerHTML = `<div class="empty-state"><div class="empty-title">No matching judgments found</div><div class="empty-sub">Try broader keywords like “438 CrPC”, “138 NI Act”, “498A”, or switch between Case Facts and Judgment Name mode.</div></div>`;
+      listEl.innerHTML = `<div class="empty-state"><div class="empty-title">${escapeHtml(t("jdgNoMatchTitle"))}</div><div class="empty-sub">${escapeHtml(t("jdgNoMatchSub"))}</div></div>`;
       return;
     }
 
@@ -1036,19 +525,18 @@
       const card = document.createElement("article");
       card.className = "jdg-card";
       const courtLine = [item.court, item.year].filter(Boolean).join(" · ");
-      const citationBadge = item.citation
-        ? `<span class="jdg-citation-pill">${escapeHtml(item.citation)}</span>`
-        : "";
-      const pts = Array.isArray(item.key_points) && item.key_points.length
-        ? `<ul class="jdg-points">${item.key_points.map((pt) => `<li>${escapeHtml(pt)}</li>`).join("")}</ul>`
-        : "";
+      const citationBadge = item.citation ? `<span class="jdg-citation-pill">${escapeHtml(item.citation)}</span>` : "";
+      const pts =
+        Array.isArray(item.key_points) && item.key_points.length
+          ? `<ul class="jdg-points">${item.key_points.map((pt) => `<li>${escapeHtml(pt)}</li>`).join("")}</ul>`
+          : "";
       card.innerHTML = `
         <h3 class="jdg-card-title">${escapeHtml(item.title)}</h3>
         <div class="jdg-card-court">${escapeHtml(courtLine || "Supreme Court of India")}${citationBadge}</div>
         <p class="jdg-card-summary">${escapeHtml(item.ratio || "")}</p>
         ${pts}
         <div class="jdg-card-actions">
-          <button type="button" class="btn btn-primary btn-sm btn-jdg-pdf" data-idx="${idx}">Download Clean A4 PDF</button>
+          <button type="button" class="btn btn-primary btn-sm btn-jdg-pdf" data-idx="${idx}">${escapeHtml(t("jdgPdfBtn"))}</button>
         </div>
       `;
       listEl.appendChild(card);
@@ -1064,7 +552,7 @@
     if (!item) return;
     const origText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "Preparing PDF…";
+    btn.textContent = state.lang === "hi" ? "PDF तैयार हो रही है…" : "Preparing PDF…";
     try {
       const res = await apiFetch(`${API_BASE}/api/judgments/pdf`, {
         method: "POST",
@@ -1089,7 +577,7 @@
       triggerDownload(blob, filename);
       showNotice(`Clean A4 judgment PDF downloaded (${filename}). Temporary server copy permanently deleted.`, "info");
     } catch (err) {
-      showNotice(err.message || "Error exporting judgment PDF.", "error");
+      showNotice(err.message || "Error exporting judgment PDF.", "error", () => downloadJudgmentPdf(idx, btn));
     } finally {
       btn.disabled = false;
       btn.textContent = origText;
@@ -1112,6 +600,18 @@
     Object.entries(map).forEach(([k, id]) => {
       $(id).classList.toggle("hidden", k !== name);
     });
+    if (name === "law" && !state.lawLoadedOnce) {
+      state.lawLoadedOnce = true;
+      runLawConvert(null, true);
+    }
+  }
+
+  function updateDraftFieldLabels() {
+    const isRti = $("drfType") && $("drfType").value === "rti";
+    const advLbl = $("drfAdvLabel");
+    if (advLbl) advLbl.textContent = isRti ? t("drfApplicantLbl") : t("drfAdvLbl");
+    const advInp = $("drfAdvocate");
+    if (advInp) advInp.placeholder = isRti ? "Full Name & Mobile / Email" : "e.g., Adv. Prem Mishra (D/1234/2024)";
   }
 
   async function runCaseBrief() {
@@ -1124,7 +624,7 @@
       return;
     }
     btn.disabled = true;
-    btn.textContent = "Generating…";
+    btn.textContent = state.lang === "hi" ? "तैयार हो रहा है…" : "Generating…";
     el.innerHTML = `
       <div class="skeleton skel-line lg w-60" style="margin-bottom:12px;"></div>
       <div class="skeleton skel-line" style="margin-bottom:8px;"></div>
@@ -1146,8 +646,8 @@
         <div class="row-between">
           <strong style="font-family:var(--font-serif);font-size:15px;">${escapeHtml(b.title_citation || "Case Brief")}</strong>
           <div class="inline-actions" style="margin:0;">
-            <button type="button" class="btn btn-secondary btn-sm" id="btnCbDocx">Export .docx</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btnCbPdf">Export A4 PDF</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCbDocx">${escapeHtml(t("exportDocx"))}</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnCbPdf">${escapeHtml(t("exportPdf"))}</button>
           </div>
         </div>
         <h4>1. Facts</h4><p>${escapeHtml(b.facts || "—")}</p>
@@ -1166,7 +666,7 @@
       showNotice(err.message, "error", () => runCaseBrief());
     } finally {
       btn.disabled = false;
-      btn.textContent = "Generate Case Brief";
+      btn.textContent = t("cbBtn");
     }
   }
 
@@ -1206,7 +706,7 @@
       tbody.innerHTML = "";
       const rows = data.results || [];
       if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-soft);padding:18px;">No matching section found. Try e.g. “420 IPC”, “438 CrPC”, “65B IEA”, or “318 BNS”.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-soft);padding:18px;">${escapeHtml(t("lawEmpty"))}</td></tr>`;
       } else {
         rows.forEach((r) => {
           const tr = document.createElement("tr");
@@ -1236,7 +736,7 @@
       return;
     }
     btn.disabled = true;
-    btn.textContent = "Extracting…";
+    btn.textContent = state.lang === "hi" ? "निकाला जा रहा है…" : "Extracting…";
     wrap.classList.remove("hidden");
     renderTableSkeletons(tbody, 2, 4);
     try {
@@ -1265,7 +765,7 @@
       showNotice(err.message, "error", () => runListOfDates());
     } finally {
       btn.disabled = false;
-      btn.textContent = "Extract List of Dates";
+      btn.textContent = t("lodBtn");
     }
   }
 
@@ -1303,7 +803,10 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error("Draft generation failed.");
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.detail || "Draft generation failed.");
+      }
       const blob = await res.blob();
       triggerDownload(blob, `${payload.draft_type}_draft.docx`);
     } catch (err) {
@@ -1322,7 +825,7 @@
       return;
     }
     btn.disabled = true;
-    btn.textContent = "Formatting…";
+    btn.textContent = state.lang === "hi" ? "फॉर्मेट हो रहा है…" : "Formatting…";
     try {
       const form = new FormData();
       if (file) form.append("file", file);
@@ -1339,10 +842,11 @@
       showNotice(err.message, "error", () => formatMemorial());
     } finally {
       btn.disabled = false;
-      btn.textContent = "Format & Download .docx";
+      btn.textContent = t("memBtn");
     }
   }
 
+  // ---------- Internship Diary (Profile + Entries persisted in localStorage) ----------
   function loadDiary() {
     try {
       const raw = localStorage.getItem(DIARY_STORAGE_KEY);
@@ -1350,7 +854,31 @@
     } catch (_) {
       state.diaryEntries = [];
     }
+    try {
+      const pRaw = localStorage.getItem(DIARY_PROFILE_KEY);
+      if (pRaw) {
+        const prof = JSON.parse(pRaw);
+        if (prof.student && $("dryStudent")) $("dryStudent").value = prof.student;
+        if (prof.college && $("dryCollege")) $("dryCollege").value = prof.college;
+        if (prof.chamber && $("dryChamber")) $("dryChamber").value = prof.chamber;
+        if (prof.period && $("dryPeriod")) $("dryPeriod").value = prof.period;
+      }
+    } catch (_) {}
     renderDiaryTable();
+  }
+
+  function saveDiaryProfile() {
+    try {
+      localStorage.setItem(
+        DIARY_PROFILE_KEY,
+        JSON.stringify({
+          student: $("dryStudent") ? $("dryStudent").value : "",
+          college: $("dryCollege") ? $("dryCollege").value : "",
+          chamber: $("dryChamber") ? $("dryChamber").value : "",
+          period: $("dryPeriod") ? $("dryPeriod").value : "",
+        })
+      );
+    } catch (_) {}
   }
 
   function saveDiary() {
@@ -1361,9 +889,10 @@
 
   function renderDiaryTable() {
     const tbody = $("dryTableBody");
+    if (!tbody) return;
     tbody.innerHTML = "";
     if (!state.diaryEntries.length) {
-      tbody.innerHTML = `<tr><td colspan="5" style="color:var(--text-soft);text-align:center;">No entries logged yet. Add your first daily observation above.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="color:var(--text-soft);text-align:center;padding:16px;">${escapeHtml(t("dryEmpty"))}</td></tr>`;
       return;
     }
     state.diaryEntries.forEach((ent, i) => {
@@ -1429,7 +958,6 @@
     }
   }
 
-  // ---------- Event Wiring ----------
   function goHome(e) {
     if (e) e.preventDefault();
     switchMainTab("filing");
@@ -1437,9 +965,11 @@
   }
 
   function init() {
-    loadHealthAndPresets();
-    bindRedactCanvasEvents();
+    let savedLang = "en";
+    try { savedLang = localStorage.getItem(LANG_STORAGE_KEY) || "en"; } catch (_) {}
+    loadHealth();
     loadDiary();
+    applyLanguage(savedLang, false);
 
     // Top-left Home logo button
     const homeBtn = $("home-btn");
@@ -1450,21 +980,14 @@
     $("tabJudgmentFinder").addEventListener("click", () => switchMainTab("judgments"));
     $("tabInternDesk").addEventListener("click", () => switchMainTab("intern"));
 
-    // Friendly empty state on Judgment Finder before first search
-    const jdgList = $("jdgResultsList");
-    if (jdgList && !jdgList.children.length) {
-      jdgList.innerHTML = `<div class="empty-state"><div class="empty-title">Search Indian Case Law</div><div class="empty-sub">Enter brief case facts or a judgment name/citation above, or tap a quick example chip.</div></div>`;
-    }
+    // Language toggle
+    document.querySelectorAll(".lang-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyLanguage(btn.dataset.lang, true));
+    });
 
-    // Intern Desk sub-tabs & actions (with 300ms debounced IPC/BNS search)
+    // Intern Desk sub-tabs & actions (with 300ms debounce on IPC/BNS converter)
     document.querySelectorAll(".subtab-btn").forEach((b) => {
-      b.addEventListener("click", () => {
-        switchInternSubtab(b.dataset.subtab);
-        if (b.dataset.subtab === "law" && !state.lawLoadedOnce) {
-          state.lawLoadedOnce = true;
-          runLawConvert(null, true);
-        }
-      });
+      b.addEventListener("click", () => switchInternSubtab(b.dataset.subtab));
     });
     const debouncedLawConvert = debounce(() => runLawConvert(null, false), 300);
     $("btnGenBrief").addEventListener("click", runCaseBrief);
@@ -1483,8 +1006,14 @@
     $("btnGenDates").addEventListener("click", runListOfDates);
     $("btnLodDocx").addEventListener("click", () => exportListOfDates("docx"));
     $("btnLodPdf").addEventListener("click", () => exportListOfDates("pdf"));
+    $("drfType").addEventListener("change", updateDraftFieldLabels);
     $("btnDownloadDraft").addEventListener("click", downloadInternDraft);
     $("btnFormatMemorial").addEventListener("click", formatMemorial);
+
+    ["dryStudent", "dryCollege", "dryChamber", "dryPeriod"].forEach((id) => {
+      const inp = $(id);
+      if (inp) inp.addEventListener("input", saveDiaryProfile);
+    });
     $("btnAddDiaryEntry").addEventListener("click", addDiaryEntry);
     $("btnExportDiaryPdf").addEventListener("click", exportDiaryPdf);
     $("btnClearDiary").addEventListener("click", () => {
@@ -1493,7 +1022,7 @@
       renderDiaryTable();
     });
 
-    // Judgment Finder events (with 300ms debounce on input)
+    // Judgment Finder (with 300ms debounce for >= 3 chars)
     const debouncedJdgSearch = debounce(() => {
       const q = $("jdgQueryInput").value.trim();
       if (q.length >= 3) runJudgmentSearch();
@@ -1512,109 +1041,6 @@
         $("jdgQueryInput").value = chip.dataset.q || "";
         runJudgmentSearch();
       });
-    });
-
-    // Language toggle
-    document.querySelectorAll(".lang-btn").forEach((btn) => {
-      btn.addEventListener("click", () => applyLanguage(btn.dataset.lang));
-    });
-
-    // Color mode segmented buttons
-    document.querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        state.colorMode = btn.dataset.colormode;
-      });
-    });
-
-    const presetSel = $("presetSelect");
-    if (presetSel) presetSel.addEventListener("change", updatePresetNote);
-
-    // Legacy Step 1 dropzone bindings (safely guarded when instant-desk.js replaces #step1Section)
-    const dropzone = $("dropzone");
-    const fileInput = $("fileInput");
-    const btnPick = $("btnPickFiles");
-    const btnClear = $("btnClearFiles");
-    if (btnPick && fileInput) {
-      btnPick.addEventListener("click", (e) => {
-        e.stopPropagation();
-        fileInput.click();
-      });
-    }
-    if (btnClear && fileInput) {
-      btnClear.addEventListener("click", (e) => {
-        e.stopPropagation();
-        state.files = [];
-        fileInput.value = "";
-        renderSelectedFiles();
-      });
-    }
-    if (dropzone && fileInput) {
-      dropzone.addEventListener("click", () => fileInput.click());
-      fileInput.addEventListener("change", () => addFiles(fileInput.files));
-      dropzone.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        dropzone.classList.add("dragover");
-      });
-      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-      dropzone.addEventListener("drop", (e) => {
-        e.preventDefault();
-        dropzone.classList.remove("dragover");
-        addFiles(e.dataTransfer.files);
-      });
-    }
-
-    const btnProcess = $("btnProcess");
-    if (btnProcess) btnProcess.addEventListener("click", runProcess);
-    $("btnExportDocx").addEventListener("click", exportTypedCopyDocx);
-    $("btnGenerate").addEventListener("click", generateFinalPdf);
-    $("btnStartOver").addEventListener("click", wipeAndReset);
-    $("btnNewFiling").addEventListener("click", wipeAndReset);
-
-    $("optGenerateIndex").addEventListener("change", (e) => {
-      $("caseTitleWrap").classList.toggle("hidden", !e.target.checked);
-    });
-
-    $("btnAddBookmark").addEventListener("click", () => {
-      state.bookmarks.push({ title: "New Section", page_index: 0, level: 1 });
-      renderBookmarks();
-    });
-
-    $("btnWhatsAppShare").addEventListener("click", () => {
-      showNotice("Phase 2 Preview: Encrypted 1-time WhatsApp link sharing will be enabled alongside Razorpay billing.", "info");
-    });
-
-    // Redaction modal buttons
-    const closeModal = () => $("redactionModal").classList.add("hidden");
-    $("btnCloseRedact").addEventListener("click", closeModal);
-    $("redactionBackdrop").addEventListener("click", closeModal);
-    $("btnUndoRedact").addEventListener("click", () => {
-      state.tempRedactBoxes.pop();
-      drawRedactCanvas();
-    });
-    $("btnClearRedact").addEventListener("click", () => {
-      state.tempRedactBoxes = [];
-      drawRedactCanvas();
-    });
-    $("btnSaveRedact").addEventListener("click", () => {
-      if (state.activeRedactPageId) {
-        if (state.tempRedactBoxes.length) {
-          state.redactions[state.activeRedactPageId] = [...state.tempRedactBoxes];
-        } else {
-          delete state.redactions[state.activeRedactPageId];
-        }
-        renderPagesGrid();
-      }
-      closeModal();
-    });
-
-    // Stepper navigation
-    $("navStep1").addEventListener("click", () => {
-      if (state.jobId) setActiveStep(1);
-    });
-    $("navStep2").addEventListener("click", () => {
-      if (state.jobId) setActiveStep(2);
     });
   }
 

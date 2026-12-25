@@ -8,13 +8,18 @@ Exports clean, unbranded A4 Times-Roman PDFs with instant zero-retention cleanup
 
 from __future__ import annotations
 
+import logging
 import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 from dotenv import load_dotenv
+
+from .pdf_fonts import estimate_block_height, finalize_unicode_pdf, insert_rich_text
+
+logger = logging.getLogger(__name__)
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 load_dotenv()
@@ -617,11 +622,14 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Optional[List[Dict[str, Any]]]:
-    """Use Gemini 2.5 Flash with Google Search Grounding to find real Indian judgments."""
+def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """
+    Use Gemini 2.5 Flash with Google Search Grounding to find real Indian judgments.
+    Returns (results_or_None, error_reason).
+    """
     client = _get_gemini_client()
     if client is None:
-        return None
+        return None, "missing_api_key"
 
     mode_desc = (
         "The advocate is searching by exact judgment name or citation."
@@ -660,9 +668,14 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Opti
             contents=prompt,
             config=config,
         )
-        data = _extract_json_object(response.text or "")
+        raw_text = response.text or ""
+        if not raw_text and getattr(response, "candidates", None):
+            parts = response.candidates[0].content.parts or []
+            raw_text = "\n".join(getattr(p, "text", "") for p in parts if getattr(p, "text", ""))
+        data = _extract_json_object(raw_text)
         if not data or not isinstance(data.get("results"), list):
-            return None
+            logger.warning("Gemini grounded judgment search returned unparseable output.")
+            return None, "invalid_json"
 
         cleaned: List[Dict[str, Any]] = []
         for item in data["results"][:max_results]:
@@ -681,16 +694,30 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Opti
                     "key_points": [str(x).strip() for x in kp if str(x).strip()][:5],
                 }
             )
-        return cleaned if cleaned else None
-    except Exception:
-        return None
+        if not cleaned:
+            return None, "empty_results"
+        return cleaned, ""
+    except Exception as exc:
+        logger.warning("Gemini grounded judgment search failed: %s", exc.__class__.__name__)
+        return None, exc.__class__.__name__
+
+
+def _strip_internal_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "title": item.get("title", ""),
+        "court": item.get("court", ""),
+        "year": item.get("year", ""),
+        "citation": item.get("citation", ""),
+        "ratio": item.get("ratio", ""),
+        "key_points": list(item.get("key_points") or []),
+    }
 
 
 def _search_local_library(query: str, mode: str, max_results: int = 6) -> List[Dict[str, Any]]:
     """Fuzzy keyword search across the curated 32+ Indian Supreme Court landmark library."""
     q_low = (query or "").lower().strip()
     if not q_low:
-        return LANDMARK_LIBRARY[:max_results]
+        return [_strip_internal_fields(item) for item in LANDMARK_LIBRARY[:max_results]]
 
     stopwords = {
         "the", "and", "for", "with", "from", "that", "this", "case", "law",
@@ -730,14 +757,14 @@ def _search_local_library(query: str, mode: str, max_results: int = 6) -> List[D
             scored.append((score, item))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
-    return [dict(item) for _, item in scored[:max_results]]
+    return [_strip_internal_fields(item) for _, item in scored[:max_results]]
 
 
 def search_judgments(query: str, mode: str = "facts", max_results: int = 6) -> Dict[str, Any]:
     """
     Search Indian Supreme Court & High Court judgments.
     1. Tries Gemini 2.5 Flash + Google Search Grounding when GEMINI_API_KEY is set.
-    2. Seamlessly falls back to the built-in curated landmark library if offline/no key.
+    2. Seamlessly falls back to the built-in curated landmark library with clean metadata.
     """
     cleaned_q = " ".join((query or "").split()).strip()
     if not cleaned_q:
@@ -749,7 +776,7 @@ def search_judgments(query: str, mode: str = "facts", max_results: int = 6) -> D
         }
 
     # Try Gemini 2.5 Flash + Google Search Grounding first
-    grounded = _search_gemini_grounded(cleaned_q, mode=mode, max_results=min(max_results, 5))
+    grounded, reason = _search_gemini_grounded(cleaned_q, mode=mode, max_results=min(max_results, 5))
     if grounded:
         return {
             "results": grounded,
@@ -760,43 +787,36 @@ def search_judgments(query: str, mode: str = "facts", max_results: int = 6) -> D
 
     # Smart Local Curated Library Fallback
     local_matches = _search_local_library(cleaned_q, mode=mode, max_results=max_results)
+    if reason == "missing_api_key":
+        fallback_note = (
+            "Showing curated landmark Supreme Court precedents "
+            "(configure GEMINI_API_KEY in backend/.env for live Google Search Grounding)."
+        )
+    else:
+        fallback_note = (
+            f"Live Google Search Grounding unavailable right now ({reason}) — "
+            "showing curated landmark Supreme Court precedents instead."
+        )
+
     if local_matches:
         return {
             "results": local_matches,
             "engine": "local_library",
             "ai_used": False,
-            "notice": (
-                "Showing curated landmark Supreme Court precedents "
-                "(configure GEMINI_API_KEY in backend/.env for live Google Search Grounding)."
-            ),
+            "fallback_reason": reason,
+            "notice": fallback_note,
         }
 
     return {
         "results": [],
         "engine": "local_library",
         "ai_used": False,
+        "fallback_reason": reason,
         "notice": (
             "No exact match found in the offline landmark library. Try broader keywords "
-            "(e.g., 438 CrPC, 138 NI Act, 498A, 65B, Injunction, Arbitration) or configure GEMINI_API_KEY for live grounded search."
+            "(e.g., 438 CrPC, 138 NI Act, 498A, 65B, Injunction, Arbitration)."
         ),
     }
-
-
-def _wrap_fitz_lines(text: str, max_width: float, fontsize: float, fontname: str = "tiro") -> List[str]:
-    words = (text or "").split()
-    if not words:
-        return []
-    lines: List[str] = []
-    cur = words[0]
-    for w in words[1:]:
-        cand = f"{cur} {w}"
-        if fitz.get_text_length(cand, fontname=fontname, fontsize=fontsize) <= max_width:
-            cur = cand
-        else:
-            lines.append(cur)
-            cur = w
-    lines.append(cur)
-    return lines
 
 
 def generate_judgment_pdf(
@@ -809,15 +829,15 @@ def generate_judgment_pdf(
     key_points: Optional[List[str]] = None,
 ) -> str:
     """
-    Generate a clean, unbranded A4 Times-Roman Court-Ready Judgment Summary PDF.
-    Zero app watermarks, blank PDF metadata, suitable for court compilation & briefs.
+    Generate a clean, unbranded A4 Unicode Court-Ready Judgment Summary PDF
+    (renders Latin, ₹ Rupee, em-dashes, and Devanagari/Hindi accurately).
     """
     doc = fitz.open()
     try:
         margin_l = 58.0
         margin_r = 52.0
-        margin_t = 62.0
-        margin_b = 58.0
+        margin_t = 58.0
+        margin_b = 64.0
         content_w = A4_WIDTH_PT - margin_l - margin_r
 
         def _new_page() -> Tuple[fitz.Page, float]:
@@ -826,64 +846,60 @@ def generate_judgment_pdf(
 
         page, y = _new_page()
 
-        # Centered Case Title (14pt Bold Times-Roman)
-        title_lines = _wrap_fitz_lines(title.strip() or "JUDGMENT", content_w, 14.0, "tibo")
-        for tl in title_lines:
-            tw = fitz.get_text_length(tl, fontname="tibo", fontsize=14.0)
-            page.insert_text(((A4_WIDTH_PT - tw) / 2.0, y), tl, fontname="tibo", fontsize=14.0, color=(0, 0, 0))
-            y += 19.0
+        # Centered Case Title (14pt Bold Unicode Serif/Devanagari)
+        title_txt = (title or "JUDGMENT").strip()
+        th = estimate_block_height(title_txt, content_w, fontsize=14.0, line_height=1.35) + 4.0
+        insert_rich_text(page, fitz.Rect(margin_l, y, margin_l + content_w, y + th), title_txt, fontsize=14.0, bold=True, align="center", line_height=1.35)
+        y += th + 2.0
 
         # Court / Year / Citation Subtitle
         meta_parts = [p.strip() for p in [court, year, citation] if p and p.strip()]
         meta_line = "  |  ".join(meta_parts)
         if meta_line:
-            for ml in _wrap_fitz_lines(meta_line, content_w, 11.5, "tiro"):
-                tw = fitz.get_text_length(ml, fontname="tiro", fontsize=11.5)
-                page.insert_text(((A4_WIDTH_PT - tw) / 2.0, y), ml, fontname="tiro", fontsize=11.5, color=(0.15, 0.15, 0.15))
-                y += 16.0
+            mh = estimate_block_height(meta_line, content_w, fontsize=11.0, line_height=1.3) + 4.0
+            insert_rich_text(page, fitz.Rect(margin_l, y, margin_l + content_w, y + mh), meta_line, fontsize=11.0, bold=False, align="center", color="#262626", line_height=1.3)
+            y += mh + 4.0
 
-        y += 8.0
         page.draw_line((margin_l, y), (A4_WIDTH_PT - margin_r, y), color=(0, 0, 0), width=1.1)
         page.draw_line((margin_l, y + 2.5), (A4_WIDTH_PT - margin_r, y + 2.5), color=(0, 0, 0), width=0.5)
-        y += 28.0
+        y += 20.0
 
         # Ratio / Practical Holding
         if ratio and ratio.strip():
-            page.insert_text((margin_l, y), "RATIO DECIDENDI / HOLDING", fontname="tibo", fontsize=12.0, color=(0, 0, 0))
-            y += 18.0
-            for ln in _wrap_fitz_lines(ratio.strip(), content_w, 12.0, "tiro"):
-                if y > A4_HEIGHT_PT - margin_b:
-                    page, y = _new_page()
-                page.insert_text((margin_l, y), ln, fontname="tiro", fontsize=12.0, color=(0, 0, 0))
-                y += 17.5
-            y += 16.0
+            insert_rich_text(page, fitz.Rect(margin_l, y, margin_l + content_w, y + 22.0), "RATIO DECIDENDI / HOLDING", fontsize=12.0, bold=True)
+            y += 22.0
+            rh = estimate_block_height(ratio.strip(), content_w, fontsize=11.5, line_height=1.42) + 8.0
+            if y + rh > A4_HEIGHT_PT - margin_b:
+                page, y = _new_page()
+            insert_rich_text(page, fitz.Rect(margin_l, y, margin_l + content_w, y + rh), ratio.strip(), fontsize=11.5, align="justify", line_height=1.42)
+            y += rh + 12.0
 
         # Citable Key Points
         points = [str(p).strip() for p in (key_points or []) if str(p).strip()]
         if points:
-            if y > A4_HEIGHT_PT - margin_b - 40.0:
+            if y + 36.0 > A4_HEIGHT_PT - margin_b:
                 page, y = _new_page()
-            page.insert_text((margin_l, y), "KEY CITABLE PRINCIPLES", fontname="tibo", fontsize=12.0, color=(0, 0, 0))
-            y += 18.0
+            insert_rich_text(page, fitz.Rect(margin_l, y, margin_l + content_w, y + 22.0), "KEY CITABLE PRINCIPLES", fontsize=12.0, bold=True)
+            y += 22.0
             for idx, pt in enumerate(points, start=1):
-                prefix = f"{idx}.  "
-                lines = _wrap_fitz_lines(prefix + pt, content_w - 10.0, 11.5, "tiro")
-                for li, ln in enumerate(lines):
-                    if y > A4_HEIGHT_PT - margin_b:
-                        page, y = _new_page()
-                    x_pos = margin_l + (0.0 if li == 0 else 16.0)
-                    page.insert_text((x_pos, y), ln, fontname="tiro", fontsize=11.5, color=(0, 0, 0))
-                    y += 16.5
-                y += 6.0
+                line_txt = f"{idx}.  {pt}"
+                ph = estimate_block_height(line_txt, content_w - 8.0, fontsize=11.0, line_height=1.38) + 6.0
+                if y + ph > A4_HEIGHT_PT - margin_b:
+                    page, y = _new_page()
+                insert_rich_text(page, fitz.Rect(margin_l + 4.0, y, margin_l + content_w, y + ph), line_txt, fontsize=11.0, line_height=1.38)
+                y += ph + 3.0
 
         # Subtle unbranded verification note at bottom
-        note_y = A4_HEIGHT_PT - 54.0
-        page.draw_line((margin_l, note_y - 10.0), (A4_WIDTH_PT - margin_r, note_y - 10.0), color=(0.75, 0.75, 0.75), width=0.5)
-        note_text = "Note: Verify full judgment text from the official court record before citing in court."
-        page.insert_text((margin_l, note_y + 4.0), note_text, fontname="tiro", fontsize=9.5, color=(0.35, 0.35, 0.35))
+        note_y = A4_HEIGHT_PT - 52.0
+        page.draw_line((margin_l, note_y - 8.0), (A4_WIDTH_PT - margin_r, note_y - 8.0), color=(0.75, 0.75, 0.75), width=0.5)
+        insert_rich_text(
+            page,
+            fitz.Rect(margin_l, note_y - 2.0, margin_l + content_w, note_y + 20.0),
+            "Note: Verify full judgment text from the official court record before citing in court.",
+            fontsize=9.0,
+            color="#555555",
+        )
 
-        doc.set_metadata({"title": "", "author": "", "subject": "", "creator": "", "producer": ""})
-        doc.save(out_path, garbage=4, deflate=True)
-        return out_path
+        return finalize_unicode_pdf(doc, out_path)
     finally:
         doc.close()

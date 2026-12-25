@@ -90,7 +90,9 @@ app.add_middleware(
 
 # -------------------- Lightweight In-Memory Per-IP Rate Limiter --------------------
 RATE_LIMIT_MAX_REQUESTS = 20
+RATE_LIMIT_EXPORT_MAX = 30
 RATE_LIMIT_WINDOW_SECONDS = 60
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB hard cap per file on server endpoints
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
 _LAST_RATE_SWEEP = 0.0
@@ -107,32 +109,59 @@ def _get_client_ip(request: Request) -> str:
     return "unknown"
 
 
-def rate_limit_ai(request: Request) -> None:
-    """Sliding-window per-IP rate limit (20 req/min) to protect GEMINI_API_KEY from abuse."""
+def _check_rate_limit(request: Request, bucket_prefix: str, max_req: int) -> None:
     global _LAST_RATE_SWEEP
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
-    ip = _get_client_ip(request)
+    key = f"{bucket_prefix}:{_get_client_ip(request)}"
 
     with _RATE_LOCK:
-        # Periodically prune stale IP entries to keep RAM minimal on Render free tier
         if now - _LAST_RATE_SWEEP > 120:
-            stale_ips = [k for k, ts_list in _RATE_BUCKETS.items() if not ts_list or ts_list[-1] < cutoff]
-            for k in stale_ips:
+            stale = [k for k, ts_list in _RATE_BUCKETS.items() if not ts_list or ts_list[-1] < cutoff]
+            for k in stale:
                 _RATE_BUCKETS.pop(k, None)
             _LAST_RATE_SWEEP = now
 
-        bucket = [t for t in _RATE_BUCKETS.get(ip, []) if t >= cutoff]
-        if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+        bucket = [t for t in _RATE_BUCKETS.get(key, []) if t >= cutoff]
+        if len(bucket) >= max_req:
             retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
-            _RATE_BUCKETS[ip] = bucket
+            _RATE_BUCKETS[key] = bucket
             raise HTTPException(
                 status_code=429,
                 detail=f"Too many requests. Please wait {retry_after} seconds before trying again.",
                 headers={"Retry-After": str(retry_after)},
             )
         bucket.append(now)
-        _RATE_BUCKETS[ip] = bucket
+        _RATE_BUCKETS[key] = bucket
+
+
+def rate_limit_ai(request: Request) -> None:
+    """Sliding-window per-IP rate limit (20 req/min) to protect GEMINI_API_KEY from abuse."""
+    _check_rate_limit(request, "ai", RATE_LIMIT_MAX_REQUESTS)
+
+
+def rate_limit_export(request: Request) -> None:
+    """Sliding-window per-IP rate limit (30 req/min) on PDF/DOCX export endpoints."""
+    _check_rate_limit(request, "export", RATE_LIMIT_EXPORT_MAX)
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Read UploadFile in chunks with a hard size limit to prevent Render 512 MB RAM OOM crashes."""
+    chunks: List[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File '{os.path.basename(upload.filename or 'upload')}' exceeds the {max_bytes // (1024 * 1024)} MB server limit. Use the Instant Browser e-Filing Desk for larger files.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 # Ephemeral in-memory registry mapping job_id -> isolated temp dir state
 JOBS_LOCK = threading.Lock()
@@ -328,7 +357,7 @@ async def process_documents(
                 continue
 
             save_path = os.path.join(uploads_dir, f"{file_idx}_{filename}")
-            content = await upload.read()
+            content = await _read_upload_limited(upload)
             if not content:
                 continue
             with open(save_path, "wb") as f:
@@ -574,7 +603,7 @@ async def export_typed_copy(req: TypedCopyRequest, background_tasks: BackgroundT
 
 # -------------------- Step 3: Generate Final Court PDF / ZIP & Instant Auto-Delete --------------------
 
-@app.post("/api/generate")
+@app.post("/api/generate", dependencies=[Depends(rate_limit_export)])
 async def generate_final_filing(req: GenerateRequest, background_tasks: BackgroundTasks):
     """
     Assemble final court-ready PDF (with flattened redactions, pagination,
@@ -702,7 +731,7 @@ def api_search_judgments(req: JudgmentSearchRequest) -> Dict[str, Any]:
     return search_judgments(query=req.query, mode=mode, max_results=6)
 
 
-@app.post("/api/judgments/pdf")
+@app.post("/api/judgments/pdf", dependencies=[Depends(rate_limit_export)])
 async def api_export_judgment_pdf(req: JudgmentPdfRequest, background_tasks: BackgroundTasks):
     """Export a clean unbranded A4 Times-Roman Judgment PDF with instant zero-retention deletion."""
     export_dir = tempfile.mkdtemp(prefix="emunshi_jdg_")
@@ -743,11 +772,14 @@ async def _read_uploaded_text_ephemeral(file: Optional[UploadFile], pasted_text:
         tmp_dir = tempfile.mkdtemp(prefix="emunshi_in_")
         try:
             save_path = os.path.join(tmp_dir, os.path.basename(file.filename))
-            content = await file.read()
+            content = await _read_upload_limited(file)
             if content:
                 with open(save_path, "wb") as f:
                     f.write(content)
-                return extract_text_from_file(save_path, file.filename)
+                try:
+                    return extract_text_from_file(save_path, file.filename)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
         finally:
             safe_rmtree(tmp_dir)
     return (pasted_text or "").strip()
@@ -764,7 +796,7 @@ async def api_case_brief(
     return generate_case_brief(raw_text)
 
 
-@app.post("/api/intern/case-brief/export")
+@app.post("/api/intern/case-brief/export", dependencies=[Depends(rate_limit_export)])
 async def api_case_brief_export(req: CaseBriefExportRequest, background_tasks: BackgroundTasks):
     export_dir = tempfile.mkdtemp(prefix="emunshi_cb_")
     try:
@@ -801,7 +833,7 @@ async def api_list_of_dates(
     return extract_list_of_dates(raw_text)
 
 
-@app.post("/api/intern/list-of-dates/export")
+@app.post("/api/intern/list-of-dates/export", dependencies=[Depends(rate_limit_export)])
 async def api_list_of_dates_export(req: ListOfDatesExportRequest, background_tasks: BackgroundTasks):
     export_dir = tempfile.mkdtemp(prefix="emunshi_lod_")
     try:
@@ -822,7 +854,7 @@ async def api_list_of_dates_export(req: ListOfDatesExportRequest, background_tas
         raise HTTPException(status_code=500, detail=f"List of dates export failed: {exc}")
 
 
-@app.post("/api/intern/draft-docx")
+@app.post("/api/intern/draft-docx", dependencies=[Depends(rate_limit_export)])
 async def api_intern_draft(req: InternDraftRequest, background_tasks: BackgroundTasks):
     export_dir = tempfile.mkdtemp(prefix="emunshi_drf_")
     try:
@@ -847,12 +879,15 @@ async def api_intern_draft(req: InternDraftRequest, background_tasks: Background
             background=background_tasks,
             headers={"X-Zero-Retention-Deleted": "true"},
         )
+    except ValueError as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         safe_rmtree(export_dir)
         raise HTTPException(status_code=500, detail=f"Draft generation failed: {exc}")
 
 
-@app.post("/api/intern/memorial-docx")
+@app.post("/api/intern/memorial-docx", dependencies=[Depends(rate_limit_export)])
 async def api_memorial_docx(
     background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(None),
@@ -879,7 +914,7 @@ async def api_memorial_docx(
         raise HTTPException(status_code=500, detail=f"Memorial formatting failed: {exc}")
 
 
-@app.post("/api/intern/diary-pdf")
+@app.post("/api/intern/diary-pdf", dependencies=[Depends(rate_limit_export)])
 async def api_diary_pdf(req: DiaryPdfRequest, background_tasks: BackgroundTasks):
     export_dir = tempfile.mkdtemp(prefix="emunshi_dry_")
     try:

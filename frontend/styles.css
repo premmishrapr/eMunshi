@@ -2004,6 +2004,93 @@ html, body {
   background: var(--bg-subtle);
 }
 
+.em-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg-page);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.em-preset-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.em-size-pill {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--navy);
+  background: var(--bg-paper);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.em-size-pill.over {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.em-extra-badges {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 3px;
+  z-index: 2;
+}
+
+.em-mini-chip {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--navy);
+  color: #FFFFFF;
+}
+
+.em-mini-chip.annex {
+  background: var(--gold);
+}
+
+.em-redact-canvas-wrap {
+  padding: 12px;
+  background: var(--bg-subtle);
+  display: flex;
+  justify-content: center;
+  overflow: auto;
+  max-height: 68vh;
+}
+
+.em-redact-canvas {
+  max-width: 100%;
+  height: auto;
+  background: #FFFFFF;
+  border: 1px solid var(--border-strong);
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.em-modal-lg {
+  max-width: 720px;
+}
+
+.em-page-actions-5 {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 3px;
+}
+
 /* Readable typography sizing refinements (replaces legacy CSS zoom) */
 .page-title { font-size: 1.5rem; }
 .section-title { font-size: 1.15rem; }
