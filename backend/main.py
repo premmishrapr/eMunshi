@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import cv2
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -71,6 +71,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://emunshi-in.web.app",
+        "https://emunshi-in.firebaseapp.com",
+        "https://emunshi.web.app",
         "https://emunshi.firebaseapp.com",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
@@ -78,8 +80,54 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Zero-Retention-Deleted", "X-Deletion-Timestamp", "X-Volume-Count", "X-File-Size-MB"],
+    expose_headers=["X-Zero-Retention-Deleted", "X-Deletion-Timestamp", "X-Volume-Count", "X-File-Size-MB", "Retry-After"],
 )
+
+# -------------------- Lightweight In-Memory Per-IP Rate Limiter --------------------
+RATE_LIMIT_MAX_REQUESTS = 20
+RATE_LIMIT_WINDOW_SECONDS = 60
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: Dict[str, List[float]] = {}
+_LAST_RATE_SWEEP = 0.0
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def rate_limit_ai(request: Request) -> None:
+    """Sliding-window per-IP rate limit (20 req/min) to protect GEMINI_API_KEY from abuse."""
+    global _LAST_RATE_SWEEP
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    ip = _get_client_ip(request)
+
+    with _RATE_LOCK:
+        # Periodically prune stale IP entries to keep RAM minimal on Render free tier
+        if now - _LAST_RATE_SWEEP > 120:
+            stale_ips = [k for k, ts_list in _RATE_BUCKETS.items() if not ts_list or ts_list[-1] < cutoff]
+            for k in stale_ips:
+                _RATE_BUCKETS.pop(k, None)
+            _LAST_RATE_SWEEP = now
+
+        bucket = [t for t in _RATE_BUCKETS.get(ip, []) if t >= cutoff]
+        if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+            retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
+            _RATE_BUCKETS[ip] = bucket
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many requests. Please wait {retry_after} seconds before trying again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+        _RATE_BUCKETS[ip] = bucket
 
 # Ephemeral in-memory registry mapping job_id -> isolated temp dir state
 JOBS_LOCK = threading.Lock()
@@ -219,7 +267,7 @@ def list_presets() -> Dict[str, Any]:
 
 # -------------------- Step 1: Process & Preview --------------------
 
-@app.post("/api/process")
+@app.post("/api/process", dependencies=[Depends(rate_limit_ai)])
 async def process_documents(
     files: List[UploadFile] = File(...),
     preset_id: str = Form("district"),
@@ -459,7 +507,7 @@ async def process_documents(
 
 # -------------------- Step 2.5: True Typed Copy (.docx) Export --------------------
 
-@app.post("/api/export-docx")
+@app.post("/api/export-docx", dependencies=[Depends(rate_limit_ai)])
 async def export_typed_copy(req: TypedCopyRequest, background_tasks: BackgroundTasks):
     """Export clean typed text of selected (or dim/faded) pages as a .docx file."""
     with JOBS_LOCK:
@@ -632,7 +680,7 @@ def delete_job_now(job_id: str) -> Dict[str, Any]:
 
 # -------------------- Judgment Finder (Case Law & Compilation) --------------------
 
-@app.post("/api/judgments/search")
+@app.post("/api/judgments/search", dependencies=[Depends(rate_limit_ai)])
 def api_search_judgments(req: JudgmentSearchRequest) -> Dict[str, Any]:
     """Search verified Indian case law by case facts or judgment name/citation."""
     mode = "name" if req.mode == "name" else "facts"
@@ -690,7 +738,7 @@ async def _read_uploaded_text_ephemeral(file: Optional[UploadFile], pasted_text:
     return (pasted_text or "").strip()
 
 
-@app.post("/api/intern/case-brief")
+@app.post("/api/intern/case-brief", dependencies=[Depends(rate_limit_ai)])
 async def api_case_brief(
     file: Optional[UploadFile] = File(None),
     text: str = Form(""),
@@ -722,12 +770,12 @@ async def api_case_brief_export(req: CaseBriefExportRequest, background_tasks: B
         raise HTTPException(status_code=500, detail=f"Case brief export failed: {exc}")
 
 
-@app.post("/api/intern/law-convert")
+@app.post("/api/intern/law-convert", dependencies=[Depends(rate_limit_ai)])
 def api_law_convert(req: LawConvertRequest) -> Dict[str, Any]:
     return convert_law_section(req.query)
 
 
-@app.post("/api/intern/list-of-dates")
+@app.post("/api/intern/list-of-dates", dependencies=[Depends(rate_limit_ai)])
 async def api_list_of_dates(
     file: Optional[UploadFile] = File(None),
     text: str = Form(""),
@@ -846,11 +894,5 @@ async def api_diary_pdf(req: DiaryPdfRequest, background_tasks: BackgroundTasks)
 
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
-
-
-@app.get("/")
-def serve_index():
-    index_path = FRONTEND_DIR / "index.html"
-    if not index_path.exists():
-        return JSONResponse({"message": "Frontend not found. Ensure frontend/index.html exists."}, status_code=404)
-    return FileResponse(str(index_path))
+    # Also serve root-relative assets (styles.css, app.js, instant-desk.js) locally
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

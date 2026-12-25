@@ -177,18 +177,147 @@
     lastBrief: null,
     lastDates: [],
     diaryEntries: [],
+    lawLoadedOnce: false,
+    lastLawQuery: null,
   };
+
+  const API_TIMEOUT_MS = 30000;
 
   const $ = (id) => document.getElementById(id);
 
-  function showNotice(msg, type = "info") {
+  function debounce(fn, waitMs = 300) {
+    let timer = null;
+    const debounced = (...args) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn(...args);
+      }, waitMs);
+    };
+    debounced.cancel = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    return debounced;
+  }
+
+  async function apiFetch(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      if (res.status === 429) {
+        const retryAfter = res.headers.get("Retry-After") || "60";
+        let detail = `Too many requests. Please wait ${retryAfter} seconds and retry.`;
+        try {
+          const j = await res.json();
+          if (j && j.detail) detail = j.detail;
+        } catch (_) {}
+        const err = new Error(detail);
+        err.isRateLimit = true;
+        err.status = 429;
+        throw err;
+      }
+      return res;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        const tErr = new Error(
+          "The server took too long to respond (Render free tier may be waking up). Please click Retry."
+        );
+        tErr.isTimeout = true;
+        throw tErr;
+      }
+      if (err && err.isRateLimit) throw err;
+      if (err instanceof TypeError) {
+        const nErr = new Error(
+          "Unable to reach the server right now (it may be waking up or offline). Please click Retry."
+        );
+        nErr.isNetwork = true;
+        throw nErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function showNotice(msg, type = "info", onRetry = null) {
     const el = $("globalNotice");
+    if (!el) return;
     if (!msg) {
       el.classList.add("hidden");
+      el.innerHTML = "";
       return;
     }
-    el.textContent = msg;
     el.className = `notice ${type}`;
+    el.innerHTML = "";
+    const row = document.createElement("div");
+    row.className = "notice-row";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    row.appendChild(span);
+    if (typeof onRetry === "function") {
+      const rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.className = "btn btn-secondary btn-xs retry-btn";
+      rBtn.textContent = "Retry";
+      rBtn.addEventListener("click", () => {
+        showNotice("");
+        onRetry();
+      });
+      row.appendChild(rBtn);
+    }
+    el.appendChild(row);
+    el.classList.remove("hidden");
+  }
+
+  function renderJudgmentSkeletons(count = 3) {
+    const el = $("jdgResultsList");
+    if (!el) return;
+    el.innerHTML = Array.from({ length: count })
+      .map(
+        () => `
+        <div class="skeleton-card" aria-hidden="true">
+          <div class="skeleton skel-line lg w-60"></div>
+          <div class="skeleton skel-line w-40"></div>
+          <div class="skeleton skel-line"></div>
+          <div class="skeleton skel-line w-85"></div>
+        </div>`
+      )
+      .join("");
+  }
+
+  function renderTableSkeletons(tbody, cols, rows = 4) {
+    if (!tbody) return;
+    tbody.innerHTML = Array.from({ length: rows })
+      .map(
+        () =>
+          `<tr>${Array.from({ length: cols })
+            .map(() => `<td><div class="skeleton skel-line"></div></td>`)
+            .join("")}</tr>`
+      )
+      .join("");
+  }
+
+  function showInlineNoticeWithRetry(el, msg, onRetry) {
+    if (!el) return;
+    el.innerHTML = "";
+    const row = document.createElement("div");
+    row.className = "notice-row";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    row.appendChild(span);
+    if (typeof onRetry === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-secondary btn-xs retry-btn";
+      btn.textContent = "Retry";
+      btn.addEventListener("click", onRetry);
+      row.appendChild(btn);
+    }
+    el.appendChild(row);
     el.classList.remove("hidden");
   }
 
@@ -219,40 +348,54 @@
   }
 
   function updatePresetNote() {
-    const id = $("presetSelect").value;
-    const p = state.presets[id];
+    const sel = $("presetSelect");
+    const note = $("presetNote");
+    const pos = $("paginationPosSelect");
+    if (!sel) return;
+    const p = state.presets[sel.value];
     if (!p) return;
-    $("presetNote").textContent = state.lang === "hi" ? p.note_hi : p.note_en;
-    $("paginationPosSelect").value = p.pagination_pos || "top-right";
+    if (note) note.textContent = state.lang === "hi" ? p.note_hi : p.note_en;
+    if (pos) pos.value = p.pagination_pos || "top-right";
   }
 
   async function loadHealthAndPresets() {
+    const dot = $("aiStatusDot");
+    const txt = $("aiStatusText");
     try {
-      const res = await fetch(`${API_BASE}/api/health`);
+      const res = await apiFetch(`${API_BASE}/api/health`, {}, 15000);
       if (!res.ok) return;
       const data = await res.json();
       const select = $("presetSelect");
-      select.innerHTML = "";
       (data.presets || []).forEach((p) => {
         state.presets[p.id] = p;
-        const opt = document.createElement("option");
-        opt.value = p.id;
-        opt.textContent = p.label_en;
-        select.appendChild(opt);
       });
-      updatePresetNote();
+      if (select) {
+        select.innerHTML = "";
+        (data.presets || []).forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.label_en;
+          select.appendChild(opt);
+        });
+        updatePresetNote();
+      }
 
-      const dot = $("aiStatusDot");
-      const txt = $("aiStatusText");
-      if (data.ai && data.ai.configured) {
-        dot.classList.add("ok");
-        txt.textContent = "Gemini 2.5 Flash Active";
-      } else {
-        dot.classList.add("fallback");
-        txt.textContent = "Local Fallback Mode";
+      if (dot && txt) {
+        dot.classList.remove("ok", "fallback");
+        if (data.ai && data.ai.configured) {
+          dot.classList.add("ok");
+          txt.textContent = "Gemini 2.5 Active";
+        } else {
+          dot.classList.add("fallback");
+          txt.textContent = "Local Desk Ready";
+        }
       }
     } catch (_) {
-      $("aiStatusText").textContent = "Server Ready";
+      if (dot && txt) {
+        dot.classList.remove("ok");
+        dot.classList.add("fallback");
+        txt.textContent = "Local Mode Ready";
+      }
     }
   }
 
@@ -323,7 +466,7 @@
     form.append("enable_ocr", state.enableOcr ? "true" : "false");
 
     try {
-      const res = await fetch(`${API_BASE}/api/process`, { method: "POST", body: form });
+      const res = await apiFetch(`${API_BASE}/api/process`, { method: "POST", body: form });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.detail || "Failed to process files.");
@@ -651,7 +794,7 @@
     if (!state.jobId) return;
     showNotice("Generating True Typed Copy (.docx)…", "info");
     try {
-      const res = await fetch(`${API_BASE}/api/export-docx`, {
+      const res = await apiFetch(`${API_BASE}/api/export-docx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -711,7 +854,7 @@
     };
 
     try {
-      const res = await fetch(`${API_BASE}/api/generate`, {
+      const res = await apiFetch(`${API_BASE}/api/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -771,7 +914,7 @@
   async function wipeAndReset() {
     if (state.jobId) {
       try {
-        await fetch(`${API_BASE}/api/job/${state.jobId}`, { method: "DELETE" });
+        await apiFetch(`${API_BASE}/api/job/${state.jobId}`, { method: "DELETE" }, 10000);
       } catch (_) {}
     }
     state.jobId = null;
@@ -800,6 +943,10 @@
       $("step1Section").classList.add("hidden");
       $("step2Section").classList.add("hidden");
       $("step3Section").classList.add("hidden");
+      if (isInt && !state.lawLoadedOnce) {
+        state.lawLoadedOnce = true;
+        runLawConvert();
+      }
     } else {
       setActiveStep(state.jobId ? 2 : 1);
     }
@@ -817,24 +964,29 @@
   }
 
   async function runJudgmentSearch(e) {
-    if (e) e.preventDefault();
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
     const query = $("jdgQueryInput").value.trim();
-    if (!query) return;
-
-    const btn = $("btnSearchJudgments");
-    const spin = $("jdgSpinner");
     const noticeBar = $("jdgNoticeBar");
     const metaBar = $("jdgMetaBar");
     const listEl = $("jdgResultsList");
+    if (!query) {
+      listEl.innerHTML = `<div class="empty-state"><div class="empty-title">Search Indian Case Law</div><div class="empty-sub">Enter brief case facts (e.g., “138 NI Act security cheque”) or a citation / party name above.</div></div>`;
+      noticeBar.classList.add("hidden");
+      metaBar.classList.add("hidden");
+      return;
+    }
+
+    const btn = $("btnSearchJudgments");
+    const spin = $("jdgSpinner");
 
     btn.disabled = true;
     spin.classList.remove("hidden");
     noticeBar.classList.add("hidden");
     metaBar.classList.add("hidden");
-    listEl.innerHTML = "";
+    renderJudgmentSkeletons(3);
 
     try {
-      const res = await fetch(`${API_BASE}/api/judgments/search`, {
+      const res = await apiFetch(`${API_BASE}/api/judgments/search`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query, mode: state.jdgMode }),
@@ -860,8 +1012,12 @@
 
       renderJudgmentResults(state.jdgResults);
     } catch (err) {
-      noticeBar.textContent = err.message || "Could not complete judgment search.";
-      noticeBar.classList.remove("hidden");
+      listEl.innerHTML = "";
+      showInlineNoticeWithRetry(
+        noticeBar,
+        err.message || "Could not complete judgment search.",
+        () => runJudgmentSearch()
+      );
     } finally {
       btn.disabled = false;
       spin.classList.add("hidden");
@@ -871,7 +1027,10 @@
   function renderJudgmentResults(results) {
     const listEl = $("jdgResultsList");
     listEl.innerHTML = "";
-    if (!results.length) return;
+    if (!results.length) {
+      listEl.innerHTML = `<div class="empty-state"><div class="empty-title">No matching judgments found</div><div class="empty-sub">Try broader keywords like “438 CrPC”, “138 NI Act”, “498A”, or switch between Case Facts and Judgment Name mode.</div></div>`;
+      return;
+    }
 
     results.forEach((item, idx) => {
       const card = document.createElement("article");
@@ -907,7 +1066,7 @@
     btn.disabled = true;
     btn.textContent = "Preparing PDF…";
     try {
-      const res = await fetch(`${API_BASE}/api/judgments/pdf`, {
+      const res = await apiFetch(`${API_BASE}/api/judgments/pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -959,22 +1118,30 @@
     const btn = $("btnGenBrief");
     const file = $("cbFile").files[0];
     const text = $("cbText").value.trim();
+    const el = $("cbResult");
     if (!file && !text) {
       showNotice("Please upload a judgment PDF/TXT or paste text.", "info");
       return;
     }
     btn.disabled = true;
     btn.textContent = "Generating…";
+    el.innerHTML = `
+      <div class="skeleton skel-line lg w-60" style="margin-bottom:12px;"></div>
+      <div class="skeleton skel-line" style="margin-bottom:8px;"></div>
+      <div class="skeleton skel-line w-85" style="margin-bottom:8px;"></div>
+      <div class="skeleton skel-line w-40" style="margin-bottom:8px;"></div>
+      <div class="skeleton skel-line"></div>
+    `;
+    el.classList.remove("hidden");
     try {
       const form = new FormData();
       if (file) form.append("file", file);
       form.append("text", text);
-      const res = await fetch(`${API_BASE}/api/intern/case-brief`, { method: "POST", body: form });
+      const res = await apiFetch(`${API_BASE}/api/intern/case-brief`, { method: "POST", body: form });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Case brief failed.");
       state.lastBrief = data.brief;
       const b = data.brief;
-      const el = $("cbResult");
       el.innerHTML = `
         <div class="row-between">
           <strong style="font-family:var(--font-serif);font-size:15px;">${escapeHtml(b.title_citation || "Case Brief")}</strong>
@@ -995,7 +1162,8 @@
       $("btnCbPdf").addEventListener("click", () => exportCaseBrief("pdf"));
       showNotice("");
     } catch (err) {
-      showNotice(err.message, "error");
+      el.classList.add("hidden");
+      showNotice(err.message, "error", () => runCaseBrief());
     } finally {
       btn.disabled = false;
       btn.textContent = "Generate Case Brief";
@@ -1005,7 +1173,7 @@
   async function exportCaseBrief(format) {
     if (!state.lastBrief) return;
     try {
-      const res = await fetch(`${API_BASE}/api/intern/case-brief/export`, {
+      const res = await apiFetch(`${API_BASE}/api/intern/case-brief/export`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ format, brief: state.lastBrief }),
@@ -1014,36 +1182,46 @@
       const blob = await res.blob();
       triggerDownload(blob, `Case_Brief.${format}`);
     } catch (err) {
-      showNotice(err.message, "error");
+      showNotice(err.message, "error", () => exportCaseBrief(format));
     }
   }
 
-  async function runLawConvert(e) {
-    if (e) e.preventDefault();
+  async function runLawConvert(e, force = false) {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
     const query = $("lawQuery").value.trim();
+    if (!force && state.lastLawQuery === query) return;
+    state.lastLawQuery = query;
     const notice = $("lawNotice");
+    const tbody = $("lawTableBody");
     notice.classList.add("hidden");
+    renderTableSkeletons(tbody, 4, 4);
     try {
-      const res = await fetch(`${API_BASE}/api/intern/law-convert`, {
+      const res = await apiFetch(`${API_BASE}/api/intern/law-convert`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query }),
       });
       const data = await res.json();
-      const tbody = $("lawTableBody");
+      if (!res.ok) throw new Error(data.detail || "Conversion lookup failed.");
       tbody.innerHTML = "";
-      (data.results || []).forEach((r) => {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td><strong>${escapeHtml(r.old)}</strong></td><td><strong>${escapeHtml(r.new)}</strong></td><td>${escapeHtml(r.topic)}</td><td>${escapeHtml(r.change)}</td>`;
-        tbody.appendChild(tr);
-      });
+      const rows = data.results || [];
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-soft);padding:18px;">No matching section found. Try e.g. “420 IPC”, “438 CrPC”, “65B IEA”, or “318 BNS”.</td></tr>`;
+      } else {
+        rows.forEach((r) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td><strong>${escapeHtml(r.old)}</strong></td><td><strong>${escapeHtml(r.new)}</strong></td><td>${escapeHtml(r.topic)}</td><td>${escapeHtml(r.change)}</td>`;
+          tbody.appendChild(tr);
+        });
+      }
       if (data.notice) {
         notice.textContent = data.notice;
         notice.classList.remove("hidden");
       }
     } catch (err) {
-      notice.textContent = err.message;
-      notice.classList.remove("hidden");
+      state.lastLawQuery = null;
+      tbody.innerHTML = "";
+      showInlineNoticeWithRetry(notice, err.message, () => runLawConvert(null, true));
     }
   }
 
@@ -1051,33 +1229,40 @@
     const btn = $("btnGenDates");
     const file = $("lodFile").files[0];
     const text = $("lodText").value.trim();
+    const wrap = $("lodResultWrap");
+    const tbody = $("lodTableBody");
     if (!file && !text) {
       showNotice("Please upload a PDF/document or paste text with dates.", "info");
       return;
     }
     btn.disabled = true;
     btn.textContent = "Extracting…";
+    wrap.classList.remove("hidden");
+    renderTableSkeletons(tbody, 2, 4);
     try {
       const form = new FormData();
       if (file) form.append("file", file);
       form.append("text", text);
-      const res = await fetch(`${API_BASE}/api/intern/list-of-dates`, { method: "POST", body: form });
+      const res = await apiFetch(`${API_BASE}/api/intern/list-of-dates`, { method: "POST", body: form });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Extraction failed.");
       state.lastDates = data.events || [];
-      const tbody = $("lodTableBody");
       tbody.innerHTML = "";
-      state.lastDates.forEach((ev) => {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td><strong>${escapeHtml(ev.date)}</strong></td><td>${escapeHtml(ev.event)}</td>`;
-        tbody.appendChild(tr);
-      });
-      $("lodResultWrap").classList.toggle("hidden", !state.lastDates.length);
+      if (!state.lastDates.length) {
+        tbody.innerHTML = `<tr><td colspan="2" style="text-align:center;color:var(--text-soft);padding:18px;">No dates detected in the uploaded text.</td></tr>`;
+      } else {
+        state.lastDates.forEach((ev) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td><strong>${escapeHtml(ev.date)}</strong></td><td>${escapeHtml(ev.event)}</td>`;
+          tbody.appendChild(tr);
+        });
+      }
       $("btnLodDocx").classList.toggle("hidden", !state.lastDates.length);
       $("btnLodPdf").classList.toggle("hidden", !state.lastDates.length);
       showNotice(state.lastDates.length ? "" : "No dates detected in the text.", "info");
     } catch (err) {
-      showNotice(err.message, "error");
+      wrap.classList.add("hidden");
+      showNotice(err.message, "error", () => runListOfDates());
     } finally {
       btn.disabled = false;
       btn.textContent = "Extract List of Dates";
@@ -1087,7 +1272,7 @@
   async function exportListOfDates(format) {
     if (!state.lastDates.length) return;
     try {
-      const res = await fetch(`${API_BASE}/api/intern/list-of-dates/export`, {
+      const res = await apiFetch(`${API_BASE}/api/intern/list-of-dates/export`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ format, title: $("lodTitle").value.trim(), events: state.lastDates }),
@@ -1096,7 +1281,7 @@
       const blob = await res.blob();
       triggerDownload(blob, `List_of_Dates.${format}`);
     } catch (err) {
-      showNotice(err.message, "error");
+      showNotice(err.message, "error", () => exportListOfDates(format));
     }
   }
 
@@ -1113,7 +1298,7 @@
         details: $("drfDetails").value.trim(),
         advocate_name: $("drfAdvocate").value.trim(),
       };
-      const res = await fetch(`${API_BASE}/api/intern/draft-docx`, {
+      const res = await apiFetch(`${API_BASE}/api/intern/draft-docx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -1122,7 +1307,7 @@
       const blob = await res.blob();
       triggerDownload(blob, `${payload.draft_type}_draft.docx`);
     } catch (err) {
-      showNotice(err.message, "error");
+      showNotice(err.message, "error", () => downloadInternDraft());
     } finally {
       btn.disabled = false;
     }
@@ -1143,7 +1328,7 @@
       if (file) form.append("file", file);
       form.append("text", text);
       form.append("title", $("memTitle").value.trim() || "Moot Memorial");
-      const res = await fetch(`${API_BASE}/api/intern/memorial-docx`, { method: "POST", body: form });
+      const res = await apiFetch(`${API_BASE}/api/intern/memorial-docx`, { method: "POST", body: form });
       if (!res.ok) {
         const err = await res.json();
         throw new Error(err.detail || "Formatting failed.");
@@ -1151,7 +1336,7 @@
       const blob = await res.blob();
       triggerDownload(blob, "Formatted_Memorial.docx");
     } catch (err) {
-      showNotice(err.message, "error");
+      showNotice(err.message, "error", () => formatMemorial());
     } finally {
       btn.disabled = false;
       btn.textContent = "Format & Download .docx";
@@ -1225,7 +1410,7 @@
       return;
     }
     try {
-      const res = await fetch(`${API_BASE}/api/intern/diary-pdf`, {
+      const res = await apiFetch(`${API_BASE}/api/intern/diary-pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1240,7 +1425,7 @@
       const blob = await res.blob();
       triggerDownload(blob, "Internship_Diary.pdf");
     } catch (err) {
-      showNotice(err.message, "error");
+      showNotice(err.message, "error", () => exportDiaryPdf());
     }
   }
 
@@ -1255,7 +1440,6 @@
     loadHealthAndPresets();
     bindRedactCanvasEvents();
     loadDiary();
-    runLawConvert(); // Populate initial top conversions cleanly
 
     // Top-left Home logo button
     const homeBtn = $("home-btn");
@@ -1266,16 +1450,34 @@
     $("tabJudgmentFinder").addEventListener("click", () => switchMainTab("judgments"));
     $("tabInternDesk").addEventListener("click", () => switchMainTab("intern"));
 
-    // Intern Desk sub-tabs & actions
+    // Friendly empty state on Judgment Finder before first search
+    const jdgList = $("jdgResultsList");
+    if (jdgList && !jdgList.children.length) {
+      jdgList.innerHTML = `<div class="empty-state"><div class="empty-title">Search Indian Case Law</div><div class="empty-sub">Enter brief case facts or a judgment name/citation above, or tap a quick example chip.</div></div>`;
+    }
+
+    // Intern Desk sub-tabs & actions (with 300ms debounced IPC/BNS search)
     document.querySelectorAll(".subtab-btn").forEach((b) => {
-      b.addEventListener("click", () => switchInternSubtab(b.dataset.subtab));
+      b.addEventListener("click", () => {
+        switchInternSubtab(b.dataset.subtab);
+        if (b.dataset.subtab === "law" && !state.lawLoadedOnce) {
+          state.lawLoadedOnce = true;
+          runLawConvert(null, true);
+        }
+      });
     });
+    const debouncedLawConvert = debounce(() => runLawConvert(null, false), 300);
     $("btnGenBrief").addEventListener("click", runCaseBrief);
-    $("lawConvertForm").addEventListener("submit", runLawConvert);
+    $("lawConvertForm").addEventListener("submit", (e) => {
+      debouncedLawConvert.cancel();
+      runLawConvert(e, true);
+    });
+    $("lawQuery").addEventListener("input", () => debouncedLawConvert());
     document.querySelectorAll(".law-chip").forEach((c) => {
       c.addEventListener("click", () => {
+        debouncedLawConvert.cancel();
         $("lawQuery").value = c.dataset.q || "";
-        runLawConvert();
+        runLawConvert(null, true);
       });
     });
     $("btnGenDates").addEventListener("click", runListOfDates);
@@ -1291,12 +1493,21 @@
       renderDiaryTable();
     });
 
-    // Judgment Finder events
+    // Judgment Finder events (with 300ms debounce on input)
+    const debouncedJdgSearch = debounce(() => {
+      const q = $("jdgQueryInput").value.trim();
+      if (q.length >= 3) runJudgmentSearch();
+    }, 300);
     $("jdgModeFacts").addEventListener("click", () => setJudgmentMode("facts"));
     $("jdgModeName").addEventListener("click", () => setJudgmentMode("name"));
-    $("jdgSearchForm").addEventListener("submit", runJudgmentSearch);
+    $("jdgSearchForm").addEventListener("submit", (e) => {
+      debouncedJdgSearch.cancel();
+      runJudgmentSearch(e);
+    });
+    $("jdgQueryInput").addEventListener("input", () => debouncedJdgSearch());
     document.querySelectorAll("#jdgExamples .chip-btn").forEach((chip) => {
       chip.addEventListener("click", () => {
+        debouncedJdgSearch.cancel();
         setJudgmentMode(chip.dataset.mode || "facts");
         $("jdgQueryInput").value = chip.dataset.q || "";
         runJudgmentSearch();
@@ -1317,35 +1528,45 @@
       });
     });
 
-    $("presetSelect").addEventListener("change", updatePresetNote);
+    const presetSel = $("presetSelect");
+    if (presetSel) presetSel.addEventListener("change", updatePresetNote);
 
-    // Dropzone & file picker
+    // Legacy Step 1 dropzone bindings (safely guarded when instant-desk.js replaces #step1Section)
     const dropzone = $("dropzone");
     const fileInput = $("fileInput");
-    $("btnPickFiles").addEventListener("click", (e) => {
-      e.stopPropagation();
-      fileInput.click();
-    });
-    $("btnClearFiles").addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.files = [];
-      fileInput.value = "";
-      renderSelectedFiles();
-    });
-    dropzone.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", () => addFiles(fileInput.files));
-    dropzone.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      dropzone.classList.add("dragover");
-    });
-    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-    dropzone.addEventListener("drop", (e) => {
-      e.preventDefault();
-      dropzone.classList.remove("dragover");
-      addFiles(e.dataTransfer.files);
-    });
+    const btnPick = $("btnPickFiles");
+    const btnClear = $("btnClearFiles");
+    if (btnPick && fileInput) {
+      btnPick.addEventListener("click", (e) => {
+        e.stopPropagation();
+        fileInput.click();
+      });
+    }
+    if (btnClear && fileInput) {
+      btnClear.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.files = [];
+        fileInput.value = "";
+        renderSelectedFiles();
+      });
+    }
+    if (dropzone && fileInput) {
+      dropzone.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => addFiles(fileInput.files));
+      dropzone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+      });
+      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+      dropzone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+        addFiles(e.dataTransfer.files);
+      });
+    }
 
-    $("btnProcess").addEventListener("click", runProcess);
+    const btnProcess = $("btnProcess");
+    if (btnProcess) btnProcess.addEventListener("click", runProcess);
     $("btnExportDocx").addEventListener("click", exportTypedCopyDocx);
     $("btnGenerate").addEventListener("click", generateFinalPdf);
     $("btnStartOver").addEventListener("click", wipeAndReset);

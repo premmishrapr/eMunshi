@@ -16,6 +16,7 @@ __pycache__/
 # Temp & IDE files
 *.tmp
 emunshi_*
+.firebase/
 .vscode/
 .idea/
 .DS_Store
