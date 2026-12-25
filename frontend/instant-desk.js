@@ -12,14 +12,22 @@
   "use strict";
   if (typeof window === "undefined") return;
 
-  const API_BASE =
-    window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
-      ? ""
-      : "https://emunshi-api.onrender.com";
+  function resolveApiBase() {
+    const host = (window.location.hostname || "").toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "";
+    }
+    if (host === "emunshi-in.web.app" || host.endsWith(".web.app") || host.endsWith(".firebaseapp.com")) {
+      return "https://emunshi-api.onrender.com";
+    }
+    return "https://emunshi-api.onrender.com";
+  }
+
+  const API_BASE = resolveApiBase();
 
   const SMART_BATCH_SIZE = 9;
   const SMART_THUMB_WIDTH = 450;
-  const SMART_API_TIMEOUT_MS = 35000;
+  const SMART_API_TIMEOUT_MS = 90000;
 
   const PRESETS = {
     district: { labelEn: "District Court (e-Filing 3.0) — 20 MB", labelHi: "जिला न्यायालय (ई-फाइलिंग 3.0) — 20 MB", maxMb: 20 },
@@ -444,7 +452,7 @@
         ai_used: false,
         lastLabel,
         networkError: true,
-        notice: err && err.name === "AbortError" ? "AI server timed out (Render may be waking up). Click Resume AI Scan." : "Could not reach AI Vision endpoint right now.",
+        notice: err && err.name === "AbortError" ? "AI server timed out after 90s (Render may still be waking up). Click Resume AI Scan." : "Could not reach AI Vision endpoint right now.",
       };
     } finally {
       clearTimeout(timer);
@@ -1151,10 +1159,24 @@
         }
         const batchCopy = scannedBatch.splice(0, scannedBatch.length);
         setProgress(`AI scanning ${rangeLabel} of ${totalScanPages}…`, processed, totalScanPages);
-        const res = await fetchSmartBookmarksBatch(
-          batchCopy.map((b) => ({ pageNumber: b.pageNumber, imageBase64: b.imageBase64 })),
-          lastLabel
-        );
+        const wakeMsg = (window.eMunshiLang === "hi")
+          ? `AI इंजन जाग रहा है, कृपया प्रतीक्षा करें… (${rangeLabel} / ${totalScanPages})`
+          : `Waking up AI engine, please wait… (AI scanning ${rangeLabel} of ${totalScanPages})`;
+        const wakeTimer = setTimeout(() => {
+          if (myEpoch === scanEpoch && isScanning) {
+            const pTxt = $("emProgressText");
+            if (pTxt) pTxt.textContent = wakeMsg;
+          }
+        }, 3000);
+        let res;
+        try {
+          res = await fetchSmartBookmarksBatch(
+            batchCopy.map((b) => ({ pageNumber: b.pageNumber, imageBase64: b.imageBase64 })),
+            lastLabel
+          );
+        } finally {
+          clearTimeout(wakeTimer);
+        }
         if (myEpoch !== scanEpoch) return;
         if (res.lastLabel) lastLabel = res.lastLabel;
         if (Array.isArray(res.bookmarks)) {

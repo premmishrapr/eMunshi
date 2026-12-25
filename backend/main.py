@@ -77,6 +77,8 @@ app.add_middleware(
     allow_origins=[
         "https://emunshi-in.web.app",
         "https://emunshi-in.firebaseapp.com",
+        "https://emunshi-73799.web.app",
+        "https://emunshi-73799.firebaseapp.com",
         "https://emunshi.web.app",
         "https://emunshi.firebaseapp.com",
         "http://localhost:8000",
@@ -291,6 +293,12 @@ class SmartBookmarksRequest(BaseModel):
 
 
 # -------------------- Health & Config Endpoints --------------------
+
+@app.get("/health")
+def shallow_health_check() -> Dict[str, str]:
+    """Lightweight liveness/wake-up endpoint for Render cold-start pings."""
+    return {"status": "ok"}
+
 
 @app.get("/api/health")
 def health_check() -> Dict[str, Any]:

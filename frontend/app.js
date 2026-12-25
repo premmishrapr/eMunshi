@@ -1,20 +1,33 @@
 /* eMunshi — Core App Controller (Vanilla JS)
    Bilingual English / हिंदी UI (persisted in localStorage), Judgment Finder,
    6-Tool Intern & Student Desk (with persisted Diary Profile + Entries),
-   300ms Debounced Search, Skeleton Loaders, Empty States & 30s API Timeout/Retry. */
+   Client-Side PDF Text Extraction (pdf.js), Render Cold-Start Resilience,
+   300ms Debounced Search, Skeleton Loaders, Empty States & 90s API Timeout/Retry. */
 
 (function () {
   "use strict";
 
-  const API_BASE =
-    window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
-      ? ""
-      : "https://emunshi-api.onrender.com";
+  function resolveApiBase() {
+    const host = (window.location.hostname || "").toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "";
+    }
+    if (host === "emunshi-in.web.app" || host.endsWith(".web.app") || host.endsWith(".firebaseapp.com")) {
+      return "https://emunshi-api.onrender.com";
+    }
+    return "https://emunshi-api.onrender.com";
+  }
+
+  const API_BASE = resolveApiBase();
 
   const DIARY_STORAGE_KEY = "emunshi_internship_diary_v1";
   const DIARY_PROFILE_KEY = "emunshi_internship_profile_v1";
   const LANG_STORAGE_KEY = "emunshi_lang_v1";
-  const API_TIMEOUT_MS = 30000;
+  const API_TIMEOUT_MS = 90000;
+  const HEALTH_PING_TIMEOUT_MS = 15000;
+  const HEALTH_RETRY_DELAY_MS = 5000;
+  const HEALTH_MAX_RETRIES = 6;
+  const PDFJS_WORKER_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
   const I18N = {
     en: {
@@ -197,6 +210,7 @@
 
   const state = {
     lang: "en",
+    backendReady: false,
     jdgMode: "facts",
     jdgResults: [],
     lastBrief: null,
@@ -262,8 +276,8 @@
       if (err && err.name === "AbortError") {
         const tErr = new Error(
           state.lang === "hi"
-            ? "सर्वर से उत्तर आने में समय लग रहा है (Render फ्री-टियर जाग रहा हो सकता है)। कृपया पुनः प्रयास करें।"
-            : "The server took too long to respond (Render free tier may be waking up). Please click Retry."
+            ? "सर्वर ने 90 सेकंड में उत्तर नहीं दिया (Render फ्री-टियर जाग रहा हो सकता है)। कृपया पुनः प्रयास करें।"
+            : "The server took longer than 90 seconds to respond (Render free tier may still be waking up). Please click Retry."
         );
         tErr.isTimeout = true;
         throw tErr;
@@ -411,31 +425,92 @@
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
-  // ---------- Health Check ----------
+  function wakingAiMsg() {
+    return state.lang === "hi"
+      ? "AI इंजन जाग रहा है, कृपया प्रतीक्षा करें…"
+      : "Waking up AI engine, please wait...";
+  }
+
+  function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // Extract selectable text from PDF / TXT files client-side via pdf.js so heavy PDFs stay in-browser
+  async function extractTextFromFileClientSide(file, maxPages = 80) {
+    if (!file) return "";
+    const name = (file.name || "").toLowerCase();
+    if (name.endsWith(".txt")) {
+      try {
+        return (await file.text()).trim();
+      } catch (_) {
+        return "";
+      }
+    }
+    if (!name.endsWith(".pdf")) return "";
+    const pdfjs = window.pdfjsLib;
+    if (!pdfjs) return "";
+    if (!pdfjs.GlobalWorkerOptions.workerSrc) {
+      pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+    }
+    let pdfDoc = null;
+    try {
+      const buf = await file.arrayBuffer();
+      pdfDoc = await pdfjs.getDocument({ data: buf }).promise;
+      const limit = Math.min(pdfDoc.numPages || 0, maxPages);
+      const chunks = [];
+      for (let p = 1; p <= limit; p++) {
+        try {
+          const page = await pdfDoc.getPage(p);
+          const tc = await page.getTextContent();
+          const line = tc.items.map((it) => it.str || "").join(" ").replace(/\s+/g, " ").trim();
+          if (line) chunks.push(line);
+        } catch (_) {}
+      }
+      return chunks.join("\n\n").trim();
+    } catch (_) {
+      return "";
+    } finally {
+      if (pdfDoc && typeof pdfDoc.destroy === "function") {
+        try { await pdfDoc.destroy(); } catch (_) {}
+      }
+    }
+  }
+
+  // ---------- Cold-Start Resilient Health Check ----------
   async function loadHealth() {
     const dot = $("aiStatusDot");
     const txt = $("aiStatusText");
-    try {
-      const res = await apiFetch(`${API_BASE}/api/health`, {}, 15000);
-      if (!res.ok) return;
-      const data = await res.json();
-      if (dot && txt) {
-        dot.classList.remove("ok", "fallback");
+    const setStatusPill = (kind, label) => {
+      if (!dot || !txt) return;
+      dot.classList.remove("ok", "fallback");
+      if (kind) dot.classList.add(kind);
+      txt.textContent = label;
+    };
+
+    for (let attempt = 0; attempt <= HEALTH_MAX_RETRIES; attempt++) {
+      try {
+        const pingRes = await apiFetch(`${API_BASE}/health`, {}, HEALTH_PING_TIMEOUT_MS);
+        if (!pingRes.ok) throw new Error(`HTTP ${pingRes.status}`);
+
+        // /health succeeded; now fetch full AI/capability status
+        const res = await apiFetch(`${API_BASE}/api/health`, {}, HEALTH_PING_TIMEOUT_MS);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        state.backendReady = true;
         if (data.ai && data.ai.configured) {
-          dot.classList.add("ok");
-          txt.textContent = "Gemini 2.5 Active";
+          setStatusPill("ok", "Gemini 2.5 Active");
         } else {
-          dot.classList.add("fallback");
-          txt.textContent = "Local Desk Ready";
+          setStatusPill("fallback", "Local Desk Ready");
+        }
+        return;
+      } catch (_) {
+        if (attempt < HEALTH_MAX_RETRIES) {
+          setStatusPill("fallback", state.lang === "hi" ? "AI जाग रहा है…" : "Waking AI…");
+          await delay(HEALTH_RETRY_DELAY_MS);
         }
       }
-    } catch (_) {
-      if (dot && txt) {
-        dot.classList.remove("ok");
-        dot.classList.add("fallback");
-        txt.textContent = "Local Mode Ready";
-      }
     }
+    setStatusPill("fallback", "Local Mode Ready");
   }
 
   // ---------- Primary Tab Switching ----------
@@ -480,15 +555,27 @@
     noticeBar.classList.add("hidden");
     metaBar.classList.add("hidden");
     renderJudgmentSkeletons(3);
+    const wakeTimer = setTimeout(() => {
+      if (metaBar && btn.disabled) {
+        metaBar.textContent = wakingAiMsg();
+        metaBar.classList.remove("hidden");
+      }
+    }, state.backendReady ? 3000 : 150);
 
     try {
-      const res = await apiFetch(`${API_BASE}/api/judgments/search`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, mode: state.jdgMode }),
-      });
+      const res = await apiFetch(
+        `${API_BASE}/api/judgments/search`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, mode: state.jdgMode }),
+        },
+        API_TIMEOUT_MS
+      );
+      clearTimeout(wakeTimer);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Search failed.");
+      state.backendReady = true;
 
       state.jdgResults = data.results || [];
       if (data.engine === "gemini_grounded") {
@@ -508,9 +595,12 @@
       }
       renderJudgmentResults(state.jdgResults);
     } catch (err) {
+      clearTimeout(wakeTimer);
+      metaBar.classList.add("hidden");
       listEl.innerHTML = "";
       showInlineNoticeWithRetry(noticeBar, err.message || "Could not complete judgment search.", () => runJudgmentSearch());
     } finally {
+      clearTimeout(wakeTimer);
       btn.disabled = false;
       spin.classList.add("hidden");
     }
@@ -629,6 +719,7 @@
     btn.disabled = true;
     btn.textContent = state.lang === "hi" ? "तैयार हो रहा है…" : "Generating…";
     el.innerHTML = `
+      <div class="field-hint" id="cbWaitHint" style="margin-bottom:10px;">${escapeHtml(state.backendReady ? (state.lang === "hi" ? "केस ब्रीफ तैयार हो रहा है…" : "Preparing case brief…") : wakingAiMsg())}</div>
       <div class="skeleton skel-line lg w-60" style="margin-bottom:12px;"></div>
       <div class="skeleton skel-line" style="margin-bottom:8px;"></div>
       <div class="skeleton skel-line w-85" style="margin-bottom:8px;"></div>
@@ -636,13 +727,34 @@
       <div class="skeleton skel-line"></div>
     `;
     el.classList.remove("hidden");
+    const wakeTimer = setTimeout(() => {
+      const hint = $("cbWaitHint");
+      if (hint) hint.textContent = wakingAiMsg();
+    }, state.backendReady ? 3000 : 150);
     try {
       const form = new FormData();
-      if (file) form.append("file", file);
-      form.append("text", text);
-      const res = await apiFetch(`${API_BASE}/api/intern/case-brief`, { method: "POST", body: form });
+      let combinedText = text;
+      let sendRawFile = Boolean(file);
+      if (file) {
+        const lowerName = (file.name || "").toLowerCase();
+        if (lowerName.endsWith(".pdf") || lowerName.endsWith(".txt")) {
+          const hint = $("cbWaitHint");
+          if (hint) hint.textContent = state.lang === "hi" ? "ब्राउज़र में टेक्स्ट निकाला जा रहा है…" : "Extracting text locally in your browser…";
+          const extracted = await extractTextFromFileClientSide(file);
+          if (extracted.length >= 25) {
+            combinedText = text ? `${text}\n\n${extracted}` : extracted;
+            sendRawFile = false;
+          }
+          if (hint) hint.textContent = state.backendReady ? (state.lang === "hi" ? "AI विश्लेषण जारी है…" : "Analyzing judgment text…") : wakingAiMsg();
+        }
+      }
+      if (sendRawFile && file) form.append("file", file);
+      form.append("text", combinedText);
+      const res = await apiFetch(`${API_BASE}/api/intern/case-brief`, { method: "POST", body: form }, API_TIMEOUT_MS);
+      clearTimeout(wakeTimer);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Case brief failed.");
+      state.backendReady = true;
       state.lastBrief = data.brief;
       const b = data.brief;
       el.innerHTML = `
@@ -665,9 +777,11 @@
       $("btnCbPdf").addEventListener("click", () => exportCaseBrief("pdf"));
       showNotice("");
     } catch (err) {
+      clearTimeout(wakeTimer);
       el.classList.add("hidden");
       showNotice(err.message, "error", () => runCaseBrief());
     } finally {
+      clearTimeout(wakeTimer);
       btn.disabled = false;
       btn.textContent = t("cbBtn");
     }
@@ -699,11 +813,15 @@
     notice.classList.add("hidden");
     renderTableSkeletons(tbody, 4, 4);
     try {
-      const res = await apiFetch(`${API_BASE}/api/intern/law-convert`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query }),
-      });
+      const res = await apiFetch(
+        `${API_BASE}/api/intern/law-convert`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query }),
+        },
+        API_TIMEOUT_MS
+      );
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Conversion lookup failed.");
       tbody.innerHTML = "";
@@ -742,13 +860,32 @@
     btn.textContent = state.lang === "hi" ? "निकाला जा रहा है…" : "Extracting…";
     wrap.classList.remove("hidden");
     renderTableSkeletons(tbody, 2, 4);
+    const wakeTimer = setTimeout(() => {
+      if (btn.disabled) {
+        showNotice(wakingAiMsg(), "info");
+      }
+    }, state.backendReady ? 3000 : 150);
     try {
       const form = new FormData();
-      if (file) form.append("file", file);
-      form.append("text", text);
-      const res = await apiFetch(`${API_BASE}/api/intern/list-of-dates`, { method: "POST", body: form });
+      let combinedText = text;
+      let sendRawFile = Boolean(file);
+      if (file) {
+        const lowerName = (file.name || "").toLowerCase();
+        if (lowerName.endsWith(".pdf") || lowerName.endsWith(".txt")) {
+          const extracted = await extractTextFromFileClientSide(file);
+          if (extracted.length >= 25) {
+            combinedText = text ? `${text}\n\n${extracted}` : extracted;
+            sendRawFile = false;
+          }
+        }
+      }
+      if (sendRawFile && file) form.append("file", file);
+      form.append("text", combinedText);
+      const res = await apiFetch(`${API_BASE}/api/intern/list-of-dates`, { method: "POST", body: form }, API_TIMEOUT_MS);
+      clearTimeout(wakeTimer);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Extraction failed.");
+      state.backendReady = true;
       state.lastDates = data.events || [];
       tbody.innerHTML = "";
       if (!state.lastDates.length) {
@@ -764,9 +901,11 @@
       $("btnLodPdf").classList.toggle("hidden", !state.lastDates.length);
       showNotice(state.lastDates.length ? "" : "No dates detected in the text.", "info");
     } catch (err) {
+      clearTimeout(wakeTimer);
       wrap.classList.add("hidden");
       showNotice(err.message, "error", () => runListOfDates());
     } finally {
+      clearTimeout(wakeTimer);
       btn.disabled = false;
       btn.textContent = t("lodBtn");
     }
