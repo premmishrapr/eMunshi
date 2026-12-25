@@ -70,7 +70,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "https://emunshi.web.app",
+        "https://emunshi-in.web.app",
         "https://emunshi.firebaseapp.com",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
