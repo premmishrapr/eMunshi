@@ -1,0 +1,856 @@
+"""
+eMunshi — Indian Court e-Filing & Document Preparation Desk
+FastAPI Backend serving API endpoints + minimalist static frontend.
+Implements strict zero-retention temporary directory isolation and instant cleanup.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import cv2
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from .ai_engine import ai_status, analyze_filing_bundle, transcribe_page_for_typed_copy
+from .intern_tools import (
+    convert_law_section,
+    export_case_brief_docx,
+    export_case_brief_pdf,
+    export_internship_diary_pdf,
+    export_list_of_dates_docx,
+    export_list_of_dates_pdf,
+    extract_list_of_dates,
+    extract_text_from_file,
+    format_memorial_docx,
+    generate_case_brief,
+    generate_intern_draft_docx,
+)
+from .judgments import generate_judgment_pdf, search_judgments
+from .processor import (
+    COURT_PRESETS,
+    ProcessedPage,
+    assemble_mixed_court_pdf_or_zip,
+    auto_rotate_image,
+    check_tesseract_status,
+    deskew_image,
+    evaluate_page_quality,
+    export_typed_copy_docx,
+    extract_pages_from_upload,
+    get_preset,
+    is_blank_page,
+    place_on_a4_with_margins,
+    remove_shadows_and_enhance,
+    run_ocr_on_image,
+    safe_rmtree,
+)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+app = FastAPI(
+    title="eMunshi — Indian Court e-Filing Desk",
+    version="1.0.0",
+    docs_url="/api/docs",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://emunshi.web.app",
+        "https://emunshi.firebaseapp.com",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Zero-Retention-Deleted", "X-Deletion-Timestamp", "X-Volume-Count", "X-File-Size-MB"],
+)
+
+# Ephemeral in-memory registry mapping job_id -> isolated temp dir state
+JOBS_LOCK = threading.Lock()
+JOBS: Dict[str, Dict[str, Any]] = {}
+MAX_JOB_TTL_SECONDS = 45 * 60  # Auto-sweep abandoned preview jobs after 45 min
+
+
+def _cleanup_job(job_id: str) -> None:
+    """Permanently delete a job's isolated temp directory and drop in-memory metadata."""
+    with JOBS_LOCK:
+        job = JOBS.pop(job_id, None)
+    if job:
+        safe_rmtree(job.get("temp_dir"))
+
+
+def _sweep_expired_jobs() -> None:
+    now = time.time()
+    expired: List[str] = []
+    with JOBS_LOCK:
+        for jid, data in JOBS.items():
+            if now - data.get("created_at", now) > MAX_JOB_TTL_SECONDS:
+                expired.append(jid)
+    for jid in expired:
+        _cleanup_job(jid)
+
+
+def _image_to_data_url(path: str) -> str:
+    with open(path, "rb") as f:
+        encoded = base64.b64encode(f.read()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+# -------------------- Pydantic Request Models --------------------
+
+class BookmarkItem(BaseModel):
+    title: str
+    page_index: int
+    level: int = 1
+
+
+class RedactionBox(BaseModel):
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class GenerateRequest(BaseModel):
+    job_id: str
+    preset_id: str = "district"
+    color_mode: str = "bw"
+    page_order: List[str] = Field(default_factory=list)
+    bookmarks: List[BookmarkItem] = Field(default_factory=list)
+    enable_pagination: bool = False
+    pagination_pos: str = "top-right"
+    skip_index_pagination: bool = True
+    index_page_id: Optional[str] = None
+    generate_auto_index: bool = False
+    case_title: str = ""
+    auto_index_rows: List[Dict[str, Any]] = Field(default_factory=list)
+    annexure_stamps: Dict[str, str] = Field(default_factory=dict)
+    redactions: Dict[str, List[RedactionBox]] = Field(default_factory=dict)
+    enable_ocr: bool = False
+
+
+class TypedCopyRequest(BaseModel):
+    job_id: str
+    page_ids: List[str] = Field(default_factory=list)
+    only_dim_pages: bool = True
+
+
+class JudgmentSearchRequest(BaseModel):
+    query: str
+    mode: str = "facts"  # "facts" | "name"
+
+
+class JudgmentPdfRequest(BaseModel):
+    title: str
+    court: str = ""
+    year: str = ""
+    citation: str = ""
+    ratio: str = ""
+    key_points: List[str] = Field(default_factory=list)
+
+
+class LawConvertRequest(BaseModel):
+    query: str = ""
+
+
+class CaseBriefExportRequest(BaseModel):
+    format: str = "docx"  # "docx" | "pdf"
+    brief: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ListOfDatesExportRequest(BaseModel):
+    format: str = "docx"  # "docx" | "pdf"
+    title: str = ""
+    events: List[Dict[str, str]] = Field(default_factory=list)
+
+
+class InternDraftRequest(BaseModel):
+    draft_type: str = "exemption"
+    court_name: str = ""
+    case_no: str = ""
+    parties: str = ""
+    date_str: str = ""
+    details: str = ""
+    advocate_name: str = ""
+
+
+class DiaryPdfRequest(BaseModel):
+    student_name: str = ""
+    college: str = ""
+    chamber_name: str = ""
+    period: str = ""
+    entries: List[Dict[str, str]] = Field(default_factory=list)
+
+
+# -------------------- Health & Config Endpoints --------------------
+
+@app.get("/api/health")
+def health_check() -> Dict[str, Any]:
+    _sweep_expired_jobs()
+    return {
+        "status": "ok",
+        "zero_retention": True,
+        "ai": ai_status(),
+        "ocr": check_tesseract_status(),
+        "presets": list(COURT_PRESETS.values()),
+    }
+
+
+@app.get("/api/presets")
+def list_presets() -> Dict[str, Any]:
+    return {"presets": list(COURT_PRESETS.values())}
+
+
+# -------------------- Step 1: Process & Preview --------------------
+
+@app.post("/api/process")
+async def process_documents(
+    files: List[UploadFile] = File(...),
+    preset_id: str = Form("district"),
+    color_mode: str = Form("bw"),
+    auto_rotate: bool = Form(True),
+    remove_blanks: bool = Form(True),
+    enable_ocr: bool = Form(False),
+    auto_sequence: bool = Form(True),
+) -> JSONResponse:
+    """
+    Process uploaded images/PDFs in an isolated temp directory and return
+    cleaned thumbnails, AI sequencing, auto-index rows, bookmarks, and defect audit.
+    """
+    _sweep_expired_jobs()
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one image or PDF file.")
+
+    preset = get_preset(preset_id)
+    dpi = int(preset["dpi"])
+    temp_dir = tempfile.mkdtemp(prefix="emunshi_")
+    job_id = uuid.uuid4().hex
+    uploads_dir = os.path.join(temp_dir, "uploads")
+    pages_dir = os.path.join(temp_dir, "pages")
+    thumbs_dir = os.path.join(temp_dir, "thumbs")
+    os.makedirs(uploads_dir, exist_ok=True)
+    os.makedirs(pages_dir, exist_ok=True)
+    os.makedirs(thumbs_dir, exist_ok=True)
+
+    tess_status = check_tesseract_status()
+    ocr_notice = ""
+    if enable_ocr and not tess_status.get("available"):
+        ocr_notice = tess_status.get("message", "Tesseract OCR is not installed; skipping searchable OCR.")
+
+    removed_blanks_count = 0
+    rotated_pages_count = 0
+    processed_pages: List[ProcessedPage] = []
+
+    try:
+        for file_idx, upload in enumerate(files):
+            filename = os.path.basename(upload.filename or f"document_{file_idx + 1}.jpg")
+            ext = Path(filename).suffix.lower()
+            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".pdf"):
+                continue
+
+            save_path = os.path.join(uploads_dir, f"{file_idx}_{filename}")
+            content = await upload.read()
+            if not content:
+                continue
+            with open(save_path, "wb") as f:
+                f.write(content)
+
+            raw_pages = extract_pages_from_upload(save_path, filename, dpi=dpi)
+            for page_info in raw_pages:
+                raw_bgr = page_info["bgr"]
+                src_pg_num = page_info["source_page_index"]
+                is_digital = bool(page_info.get("is_digital_pdf"))
+
+                page_id = f"pg_{uuid.uuid4().hex[:10]}"
+                img_path = os.path.join(pages_dir, f"{page_id}.jpg")
+                thumb_path = os.path.join(thumbs_dir, f"{page_id}_thumb.jpg")
+
+                if is_digital:
+                    # 100% lossless digital PDF page: keep native vector untouched,
+                    # save preview JPEG only for UI display & optional redaction canvas.
+                    preview_img = raw_bgr
+                    cv2.imwrite(img_path, preview_img, [cv2.IMWRITE_JPEG_QUALITY, 86])
+
+                    th_h = 340
+                    th_w = max(120, int(round(preview_img.shape[1] * (th_h / preview_img.shape[0]))))
+                    thumb = cv2.resize(preview_img, (th_w, th_h), interpolation=cv2.INTER_AREA)
+                    cv2.imwrite(thumb_path, thumb, [cv2.IMWRITE_JPEG_QUALITY, 78])
+
+                    processed_pages.append(
+                        ProcessedPage(
+                            page_id=page_id,
+                            source_name=filename,
+                            source_page_index=src_pg_num,
+                            image_path=img_path,
+                            thumb_path=thumb_path,
+                            width=preview_img.shape[1],
+                            height=preview_img.shape[0],
+                            is_digital_pdf=True,
+                            source_pdf_path=page_info.get("source_pdf_path"),
+                            source_pdf_index=int(page_info.get("source_pdf_index", 0)),
+                            rotation_applied=0,
+                            quality_score=100.0,
+                            contrast_score=100.0,
+                            sharpness_score=100.0,
+                            is_dim=False,
+                            is_blurry=False,
+                            ocr_text=page_info.get("native_text", ""),
+                        )
+                    )
+                    continue
+
+                # Scanned PDF page or uploaded camera image -> run OpenCV pipeline
+                if remove_blanks and is_blank_page(raw_bgr):
+                    removed_blanks_count += 1
+                    continue
+
+                quality_score, contrast_score, sharpness_score, is_dim, is_blurry = evaluate_page_quality(raw_bgr)
+
+                rot_deg = 0
+                working = raw_bgr
+                if auto_rotate:
+                    working, rot_deg = auto_rotate_image(working, allow_tesseract_osd=bool(tess_status.get("available")))
+                    if rot_deg != 0:
+                        rotated_pages_count += 1
+
+                working = deskew_image(working)
+                cleaned = remove_shadows_and_enhance(working, color_mode=color_mode)
+                a4_img = place_on_a4_with_margins(cleaned, preset)
+
+                cv2.imwrite(img_path, a4_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+                th_h = 340
+                th_w = max(120, int(round(a4_img.shape[1] * (th_h / a4_img.shape[0]))))
+                thumb = cv2.resize(a4_img, (th_w, th_h), interpolation=cv2.INTER_AREA)
+                cv2.imwrite(thumb_path, thumb, [cv2.IMWRITE_JPEG_QUALITY, 78])
+
+                ocr_text = ""
+                if enable_ocr and tess_status.get("available"):
+                    ocr_text, page_notice = run_ocr_on_image(cleaned, tess_status)
+                    if not ocr_notice and page_notice:
+                        ocr_notice = page_notice
+
+                processed_pages.append(
+                    ProcessedPage(
+                        page_id=page_id,
+                        source_name=filename,
+                        source_page_index=src_pg_num,
+                        image_path=img_path,
+                        thumb_path=thumb_path,
+                        width=a4_img.shape[1],
+                        height=a4_img.shape[0],
+                        is_digital_pdf=False,
+                        rotation_applied=rot_deg,
+                        quality_score=quality_score,
+                        contrast_score=contrast_score,
+                        sharpness_score=sharpness_score,
+                        is_dim=is_dim,
+                        is_blurry=is_blurry,
+                        ocr_text=ocr_text,
+                    )
+                )
+
+        if not processed_pages:
+            raise HTTPException(
+                status_code=400,
+                detail="No valid non-blank pages found in uploaded files (supported: JPG, PNG, WEBP, PDF).",
+            )
+
+        # AI Index Reader, Sequencer, Auto-Index, Bookmarks & Registry Defect Audit
+        pages_meta_for_ai = [
+            {
+                "page_id": p.page_id,
+                "source_name": p.source_name,
+                "thumb_path": p.thumb_path,
+                "is_digital_pdf": p.is_digital_pdf,
+                "quality_score": p.quality_score,
+                "contrast_score": p.contrast_score,
+                "sharpness_score": p.sharpness_score,
+                "is_dim": p.is_dim,
+                "is_blurry": p.is_blurry,
+                "ocr_text": p.ocr_text,
+            }
+            for p in processed_pages
+        ]
+
+        ai_result = analyze_filing_bundle(
+            pages_meta_for_ai,
+            court_label=preset["label_en"],
+            auto_sequence=auto_sequence,
+        )
+
+        # Reorder pages according to AI suggested sequence if enabled
+        page_map = {p.page_id: p for p in processed_pages}
+        ordered_ids = ai_result.get("suggested_order") or [p.page_id for p in processed_pages]
+        ordered_pages = [page_map[pid] for pid in ordered_ids if pid in page_map]
+
+        with JOBS_LOCK:
+            JOBS[job_id] = {
+                "temp_dir": temp_dir,
+                "created_at": time.time(),
+                "preset_id": preset["id"],
+                "color_mode": color_mode,
+                "pages": {p.page_id: p for p in ordered_pages},
+                "default_order": [p.page_id for p in ordered_pages],
+            }
+
+        response_pages = []
+        for idx, p in enumerate(ordered_pages):
+            response_pages.append(
+                {
+                    "page_id": p.page_id,
+                    "order_index": idx,
+                    "source_name": p.source_name,
+                    "source_page_index": p.source_page_index,
+                    "is_digital_pdf": p.is_digital_pdf,
+                    "thumbnail": _image_to_data_url(p.thumb_path),
+                    "preview_image": _image_to_data_url(p.image_path),
+                    "rotation_applied": p.rotation_applied,
+                    "quality_score": p.quality_score,
+                    "sharpness_score": p.sharpness_score,
+                    "is_dim": p.is_dim,
+                    "is_blurry": p.is_blurry,
+                    "has_ocr": bool(p.ocr_text),
+                    "is_index_page": p.page_id == ai_result.get("index_page_id"),
+                }
+            )
+
+        return JSONResponse(
+            {
+                "job_id": job_id,
+                "preset": preset,
+                "color_mode": color_mode,
+                "stats": {
+                    "total_pages": len(response_pages),
+                    "removed_blanks": removed_blanks_count,
+                    "rotated_pages": rotated_pages_count,
+                    "dim_pages": sum(1 for p in ordered_pages if p.is_dim),
+                    "blurry_pages": sum(1 for p in ordered_pages if p.is_blurry),
+                },
+                "ocr_notice": ocr_notice,
+                "ocr_available": bool(tess_status.get("available")),
+                "ai": ai_result,
+                "pages": response_pages,
+            }
+        )
+    except HTTPException:
+        safe_rmtree(temp_dir)
+        raise
+    except Exception as exc:
+        safe_rmtree(temp_dir)
+        raise HTTPException(status_code=500, detail=f"Document processing failed: {exc}")
+
+
+# -------------------- Step 2.5: True Typed Copy (.docx) Export --------------------
+
+@app.post("/api/export-docx")
+async def export_typed_copy(req: TypedCopyRequest, background_tasks: BackgroundTasks):
+    """Export clean typed text of selected (or dim/faded) pages as a .docx file."""
+    with JOBS_LOCK:
+        job = JOBS.get(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Session expired or already deleted. Please re-upload files.")
+
+    pages_dict: Dict[str, ProcessedPage] = job["pages"]
+    preset = get_preset(job.get("preset_id", "district"))
+
+    target_ids = req.page_ids or job.get("default_order", [])
+    if req.only_dim_pages and not req.page_ids:
+        dim_ids = [pid for pid in target_ids if pid in pages_dict and (pages_dict[pid].is_dim or pages_dict[pid].is_blurry)]
+        if dim_ids:
+            target_ids = dim_ids
+
+    sections: List[Dict[str, Any]] = []
+    for idx, pid in enumerate(target_ids, start=1):
+        p = pages_dict.get(pid)
+        if not p:
+            continue
+        text = transcribe_page_for_typed_copy(p.image_path, ocr_fallback=p.ocr_text)
+        sections.append(
+            {
+                "page_number": idx,
+                "label": f"Page {idx} — {p.source_name}",
+                "text": text,
+            }
+        )
+
+    if not sections:
+        raise HTTPException(status_code=400, detail="No pages selected for typed copy export.")
+
+    export_dir = tempfile.mkdtemp(prefix="emunshi_docx_")
+    try:
+        out_path = os.path.join(export_dir, "eMunshi_True_Typed_Copy.docx")
+        export_typed_copy_docx(sections, out_path, court_label=preset["label_en"])
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(
+            out_path,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename="eMunshi_True_Typed_Copy.docx",
+            headers={"X-Zero-Retention-Deleted": "true"},
+        )
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"Failed to generate .docx: {exc}")
+
+
+# -------------------- Step 3: Generate Final Court PDF / ZIP & Instant Auto-Delete --------------------
+
+@app.post("/api/generate")
+async def generate_final_filing(req: GenerateRequest, background_tasks: BackgroundTasks):
+    """
+    Assemble final court-ready PDF (with flattened redactions, pagination,
+    annexure stamps, optional auto-index page, OCR text layer, bookmarks,
+    compression & volume splitting) and IMMEDIATELY delete the entire temp
+    directory once FileResponse finishes delivering the file.
+    """
+    with JOBS_LOCK:
+        job = JOBS.get(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Session expired or already deleted. Please re-upload files.")
+
+    temp_dir = job["temp_dir"]
+    pages_dict: Dict[str, ProcessedPage] = job["pages"]
+    preset = get_preset(req.preset_id or job.get("preset_id", "district"))
+    dpi = int(preset["dpi"])
+    max_mb = float(preset["max_mb"])
+
+    ordered_ids = [pid for pid in req.page_order if pid in pages_dict]
+    if not ordered_ids:
+        ordered_ids = [pid for pid in job.get("default_order", []) if pid in pages_dict]
+    if not ordered_ids:
+        _cleanup_job(req.job_id)
+        raise HTTPException(status_code=400, detail="No pages available to assemble.")
+
+    try:
+        out_dir = os.path.join(temp_dir, "output")
+        os.makedirs(out_dir, exist_ok=True)
+
+        ordered_pages = [pages_dict[pid] for pid in ordered_ids]
+
+        # Prepare Auto-Index rows only if explicitly requested by user
+        index_rows: List[Dict[str, Any]] = []
+        if req.generate_auto_index:
+            index_rows = list(req.auto_index_rows or [])
+            if not index_rows:
+                total_doc_pages = len(ordered_pages)
+                sorted_bm = sorted(req.bookmarks, key=lambda b: b.page_index)
+                for bi, bm in enumerate(sorted_bm):
+                    s = max(1, bm.page_index + 1)
+                    e = sorted_bm[bi + 1].page_index if bi + 1 < len(sorted_bm) else total_doc_pages
+                    e = max(s, min(total_doc_pages, e))
+                    index_rows.append(
+                        {
+                            "title": bm.title,
+                            "annexure": "—",
+                            "page_range": f"{s}" if s == e else f"{s}–{e}",
+                        }
+                    )
+
+        # Prepare PyMuPDF Bookmarks (TOC) — offset by index page count is applied inside assembler
+        toc_entries: List[tuple[int, str, int]] = []
+        for bm in req.bookmarks:
+            if bm.title and 0 <= bm.page_index < len(ordered_pages):
+                toc_entries.append((max(1, min(3, bm.level)), bm.title.strip(), bm.page_index + 1))
+
+        # Flatten Pydantic redaction models to plain dicts
+        redactions_plain: Dict[str, List[Dict[str, float]]] = {
+            pid: [b.model_dump() for b in boxes]
+            for pid, boxes in req.redactions.items()
+            if boxes
+        }
+
+        out_path, media_type, meta = assemble_mixed_court_pdf_or_zip(
+            ordered_pages=ordered_pages,
+            out_dir=out_dir,
+            max_mb=max_mb,
+            bookmarks=toc_entries,
+            color_mode=req.color_mode,
+            enable_pagination=req.enable_pagination,
+            pagination_pos=req.pagination_pos or preset["pagination_pos"],
+            skip_index_pagination=req.skip_index_pagination,
+            index_page_id=req.index_page_id,
+            generate_auto_index=req.generate_auto_index,
+            auto_index_rows=index_rows,
+            court_label=preset["label_en"],
+            case_title=req.case_title,
+            annexure_stamps=req.annexure_stamps,
+            redactions_map=redactions_plain,
+            enable_ocr=req.enable_ocr,
+            dpi=dpi,
+            base_name=f"court_filing_{preset['id']}",
+        )
+
+        deleted_ts = datetime.now(timezone.utc).isoformat()
+        # Instant Zero-Retention Deletion immediately after FileResponse completes
+        background_tasks.add_task(_cleanup_job, req.job_id)
+
+        return FileResponse(
+            out_path,
+            media_type=media_type,
+            filename=os.path.basename(out_path),
+            background=background_tasks,
+            headers={
+                "X-Zero-Retention-Deleted": "true",
+                "X-Deletion-Timestamp": deleted_ts,
+                "X-Volume-Count": str(meta["volumes"]),
+                "X-File-Size-MB": str(meta["size_mb"]),
+            },
+        )
+    except HTTPException:
+        _cleanup_job(req.job_id)
+        raise
+    except Exception as exc:
+        _cleanup_job(req.job_id)
+        raise HTTPException(status_code=500, detail=f"Final PDF generation failed: {exc}")
+
+
+@app.delete("/api/job/{job_id}")
+def delete_job_now(job_id: str) -> Dict[str, Any]:
+    """Allow immediate manual wipe of a preview session."""
+    _cleanup_job(job_id)
+    return {
+        "deleted": True,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# -------------------- Judgment Finder (Case Law & Compilation) --------------------
+
+@app.post("/api/judgments/search")
+def api_search_judgments(req: JudgmentSearchRequest) -> Dict[str, Any]:
+    """Search verified Indian case law by case facts or judgment name/citation."""
+    mode = "name" if req.mode == "name" else "facts"
+    return search_judgments(query=req.query, mode=mode, max_results=6)
+
+
+@app.post("/api/judgments/pdf")
+async def api_export_judgment_pdf(req: JudgmentPdfRequest, background_tasks: BackgroundTasks):
+    """Export a clean unbranded A4 Times-Roman Judgment PDF with instant zero-retention deletion."""
+    export_dir = tempfile.mkdtemp(prefix="emunshi_jdg_")
+    try:
+        safe_slug = "".join(c if c.isalnum() else "_" for c in (req.title or "judgment"))[:48].strip("_") or "judgment"
+        filename = f"{safe_slug}.pdf"
+        out_path = os.path.join(export_dir, filename)
+        generate_judgment_pdf(
+            out_path=out_path,
+            title=req.title,
+            court=req.court,
+            year=req.year,
+            citation=req.citation,
+            ratio=req.ratio,
+            key_points=req.key_points,
+        )
+        deleted_ts = datetime.now(timezone.utc).isoformat()
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(
+            out_path,
+            media_type="application/pdf",
+            filename=filename,
+            background=background_tasks,
+            headers={
+                "X-Zero-Retention-Deleted": "true",
+                "X-Deletion-Timestamp": deleted_ts,
+            },
+        )
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"Failed to generate judgment PDF: {exc}")
+
+
+# -------------------- Intern & Student Desk Endpoints (Zero-Retention) --------------------
+
+async def _read_uploaded_text_ephemeral(file: Optional[UploadFile], pasted_text: str) -> str:
+    if file is not None and file.filename:
+        tmp_dir = tempfile.mkdtemp(prefix="emunshi_in_")
+        try:
+            save_path = os.path.join(tmp_dir, os.path.basename(file.filename))
+            content = await file.read()
+            if content:
+                with open(save_path, "wb") as f:
+                    f.write(content)
+                return extract_text_from_file(save_path, file.filename)
+        finally:
+            safe_rmtree(tmp_dir)
+    return (pasted_text or "").strip()
+
+
+@app.post("/api/intern/case-brief")
+async def api_case_brief(
+    file: Optional[UploadFile] = File(None),
+    text: str = Form(""),
+) -> Dict[str, Any]:
+    raw_text = await _read_uploaded_text_ephemeral(file, text)
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Please upload a PDF/document or paste judgment text.")
+    return generate_case_brief(raw_text)
+
+
+@app.post("/api/intern/case-brief/export")
+async def api_case_brief_export(req: CaseBriefExportRequest, background_tasks: BackgroundTasks):
+    export_dir = tempfile.mkdtemp(prefix="emunshi_cb_")
+    try:
+        if req.format.lower() == "pdf":
+            out_path = os.path.join(export_dir, "Case_Brief.pdf")
+            export_case_brief_pdf(req.brief, out_path)
+            media = "application/pdf"
+            fname = "Case_Brief.pdf"
+        else:
+            out_path = os.path.join(export_dir, "Case_Brief.docx")
+            export_case_brief_docx(req.brief, out_path)
+            media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            fname = "Case_Brief.docx"
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(out_path, media_type=media, filename=fname, background=background_tasks, headers={"X-Zero-Retention-Deleted": "true"})
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"Case brief export failed: {exc}")
+
+
+@app.post("/api/intern/law-convert")
+def api_law_convert(req: LawConvertRequest) -> Dict[str, Any]:
+    return convert_law_section(req.query)
+
+
+@app.post("/api/intern/list-of-dates")
+async def api_list_of_dates(
+    file: Optional[UploadFile] = File(None),
+    text: str = Form(""),
+) -> Dict[str, Any]:
+    raw_text = await _read_uploaded_text_ephemeral(file, text)
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Please upload a PDF/document or paste petition/FIR text.")
+    return extract_list_of_dates(raw_text)
+
+
+@app.post("/api/intern/list-of-dates/export")
+async def api_list_of_dates_export(req: ListOfDatesExportRequest, background_tasks: BackgroundTasks):
+    export_dir = tempfile.mkdtemp(prefix="emunshi_lod_")
+    try:
+        if req.format.lower() == "pdf":
+            out_path = os.path.join(export_dir, "List_of_Dates.pdf")
+            export_list_of_dates_pdf(req.events, req.title, out_path)
+            media = "application/pdf"
+            fname = "List_of_Dates.pdf"
+        else:
+            out_path = os.path.join(export_dir, "List_of_Dates.docx")
+            export_list_of_dates_docx(req.events, req.title, out_path)
+            media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            fname = "List_of_Dates.docx"
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(out_path, media_type=media, filename=fname, background=background_tasks, headers={"X-Zero-Retention-Deleted": "true"})
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"List of dates export failed: {exc}")
+
+
+@app.post("/api/intern/draft-docx")
+async def api_intern_draft(req: InternDraftRequest, background_tasks: BackgroundTasks):
+    export_dir = tempfile.mkdtemp(prefix="emunshi_drf_")
+    try:
+        safe_name = "".join(c for c in req.draft_type if c.isalnum()) or "draft"
+        fname = f"{safe_name}_draft.docx"
+        out_path = os.path.join(export_dir, fname)
+        generate_intern_draft_docx(
+            draft_type=req.draft_type,
+            court_name=req.court_name,
+            case_no=req.case_no,
+            parties=req.parties,
+            date_str=req.date_str,
+            details=req.details,
+            advocate_name=req.advocate_name,
+            out_path=out_path,
+        )
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(
+            out_path,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename=fname,
+            background=background_tasks,
+            headers={"X-Zero-Retention-Deleted": "true"},
+        )
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"Draft generation failed: {exc}")
+
+
+@app.post("/api/intern/memorial-docx")
+async def api_memorial_docx(
+    background_tasks: BackgroundTasks,
+    file: Optional[UploadFile] = File(None),
+    text: str = Form(""),
+    title: str = Form("Moot Memorial"),
+):
+    raw_text = await _read_uploaded_text_ephemeral(file, text)
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Please upload a .docx/.txt/.pdf draft or paste text.")
+    export_dir = tempfile.mkdtemp(prefix="emunshi_mem_")
+    try:
+        out_path = os.path.join(export_dir, "Formatted_Memorial.docx")
+        format_memorial_docx(raw_text, title=title, out_path=out_path)
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(
+            out_path,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename="Formatted_Memorial.docx",
+            background=background_tasks,
+            headers={"X-Zero-Retention-Deleted": "true"},
+        )
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"Memorial formatting failed: {exc}")
+
+
+@app.post("/api/intern/diary-pdf")
+async def api_diary_pdf(req: DiaryPdfRequest, background_tasks: BackgroundTasks):
+    export_dir = tempfile.mkdtemp(prefix="emunshi_dry_")
+    try:
+        out_path = os.path.join(export_dir, "Internship_Diary.pdf")
+        export_internship_diary_pdf(
+            student_name=req.student_name,
+            college=req.college,
+            chamber_name=req.chamber_name,
+            period=req.period,
+            entries=req.entries,
+            out_path=out_path,
+        )
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(
+            out_path,
+            media_type="application/pdf",
+            filename="Internship_Diary.pdf",
+            background=background_tasks,
+            headers={"X-Zero-Retention-Deleted": "true"},
+        )
+    except Exception as exc:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail=f"Internship diary export failed: {exc}")
+
+
+# -------------------- Static Frontend Hosting --------------------
+
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index():
+    index_path = FRONTEND_DIR / "index.html"
+    if not index_path.exists():
+        return JSONResponse({"message": "Frontend not found. Ensure frontend/index.html exists."}, status_code=404)
+    return FileResponse(str(index_path))

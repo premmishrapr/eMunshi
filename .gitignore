@@ -1,0 +1,22 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Secrets & local env
+backend/.env
+.env
+*.env.local
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temp & IDE files
+*.tmp
+emunshi_*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
