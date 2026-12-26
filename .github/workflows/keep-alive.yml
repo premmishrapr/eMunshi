@@ -1,0 +1,44 @@
+name: Keep Render Backend Alive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
+jobs:
+  ping-render:
+    name: Ping Render /health
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping eMunshi Render backend
+        shell: bash
+        run: |
+          PRIMARY_URL="https://emunshi-api.onrender.com/health"
+          FALLBACK_URL="https://emunshi-api.onrender.com/api/health"
+
+          echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Pinging ${PRIMARY_URL}"
+          if curl -fsS --max-time 30 "${PRIMARY_URL}"; then
+            echo ""
+            echo "Keep-alive ping succeeded."
+            exit 0
+          fi
+
+          echo "Primary ping failed; retrying in 10s..."
+          sleep 10
+          if curl -fsS --max-time 30 "${PRIMARY_URL}"; then
+            echo ""
+            echo "Retry ping succeeded."
+            exit 0
+          fi
+
+          echo "Retry failed; falling back to ${FALLBACK_URL}"
+          curl -fsS --max-time 30 "${FALLBACK_URL}"
+          echo ""
+          echo "Fallback ping succeeded."
