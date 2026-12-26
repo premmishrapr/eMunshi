@@ -1,5 +1,5 @@
 """
-eMunshi — Gemini AI Engine (google-genai SDK, gemini-2.5-flash)
+eMunshi — Gemini AI Engine (google-genai SDK, ordered model fallback chain)
 Handles:
   1. Index Reading & Page Sequencing
   2. Reverse Mode (Auto-Index Generator)
@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 from PIL import Image
 
+from .gemini_client import generate_content_with_fallback, get_gemini_models, get_primary_gemini_model
+
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 load_dotenv()
 
@@ -33,7 +35,7 @@ except Exception:
     types = None
     HAS_GENAI = False
 
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = get_primary_gemini_model()
 
 
 def _get_client() -> Optional[Any]:
@@ -49,12 +51,15 @@ def _get_client() -> Optional[Any]:
 def ai_status() -> Dict[str, Any]:
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     configured = bool(HAS_GENAI and api_key and api_key != "your_key_here")
+    models = get_gemini_models()
+    primary = models[0]
     return {
         "configured": configured,
-        "model": MODEL_NAME,
+        "model": primary,
+        "models": models,
         "sdk_installed": HAS_GENAI,
         "message": (
-            f"Gemini AI active ({MODEL_NAME})"
+            f"Gemini AI active ({' -> '.join(models)})"
             if configured
             else "GEMINI_API_KEY not set — running in smart local fallback mode."
         ),
@@ -300,8 +305,8 @@ def analyze_filing_bundle(
                 with Image.open(thumb_path) as im:
                     contents.append(im.convert("RGB").copy())
 
-        response = client.models.generate_content(
-            model=MODEL_NAME,
+        response, used_model = generate_content_with_fallback(
+            client,
             contents=contents,
             config=types.GenerateContentConfig(
                 temperature=0.1,
@@ -361,7 +366,7 @@ def analyze_filing_bundle(
 
         return {
             "ai_used": True,
-            "model": MODEL_NAME,
+            "model": used_model,
             "summary": str(data.get("summary") or "Gemini AI analyzed the filing bundle.").strip(),
             "has_index_page": bool(data.get("has_index_page")),
             "index_page_id": data.get("index_page_id") if data.get("index_page_id") in all_ids else None,
@@ -377,7 +382,7 @@ def analyze_filing_bundle(
 
 
 def transcribe_page_for_typed_copy(image_path: str, ocr_fallback: str = "") -> str:
-    """Use Gemini 2.5 Flash to transcribe a dim/faded legal page into clean typed text."""
+    """Use Gemini Vision (with fallback chain) to transcribe a dim/faded legal page into clean typed text."""
     client = _get_client()
     if client is None or not os.path.exists(image_path):
         return ocr_fallback.strip() or "[Configure GEMINI_API_KEY in backend/.env or install Tesseract OCR to auto-transcribe this page.]"
@@ -392,8 +397,8 @@ def transcribe_page_for_typed_copy(image_path: str, ocr_fallback: str = "") -> s
             "dates, names, Hindi/English text, and mark illegible words as [illegible]. "
             "Do not add commentary or markdown fences."
         )
-        response = client.models.generate_content(
-            model=MODEL_NAME,
+        response, _ = generate_content_with_fallback(
+            client,
             contents=[prompt, rgb],
             config=types.GenerateContentConfig(temperature=0.0),
         )
@@ -489,8 +494,8 @@ def detect_smart_bookmarks_from_images(
         return {"bookmarks": [], "ai_used": False, "lastLabel": prev_label, "notice": "No valid thumbnail images in batch."}
 
     try:
-        response = client.models.generate_content(
-            model=MODEL_NAME,
+        response, used_model = generate_content_with_fallback(
+            client,
             contents=contents,
             config=types.GenerateContentConfig(
                 temperature=0.05,
@@ -499,7 +504,7 @@ def detect_smart_bookmarks_from_images(
         )
         data = _extract_json(response.text or "")
         if not data:
-            return {"bookmarks": [], "ai_used": True, "lastLabel": prev_label, "notice": "Could not parse AI response for batch."}
+            return {"bookmarks": [], "ai_used": True, "model": used_model, "lastLabel": prev_label, "notice": "Could not parse AI response for batch."}
 
         raw_bms = data.get("bookmarks") or []
         cleaned: List[Dict[str, Any]] = []
@@ -526,6 +531,7 @@ def detect_smart_bookmarks_from_images(
         return {
             "bookmarks": cleaned,
             "ai_used": True,
+            "model": used_model,
             "lastLabel": final_last,
             "notice": "",
         }

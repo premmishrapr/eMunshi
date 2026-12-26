@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pymupdf as fitz  # PyMuPDF
 from dotenv import load_dotenv
 
+from .gemini_client import generate_content_with_fallback, get_primary_gemini_model
 from .pdf_fonts import estimate_block_height, finalize_unicode_pdf, insert_rich_text
 
 VALID_DRAFT_TYPES = {"exemption", "adjournment", "vakalatnama", "ni138", "affidavit", "rti"}
@@ -52,7 +53,7 @@ except Exception:
     Document = None
     HAS_DOCX = False
 
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = get_primary_gemini_model()
 A4_WIDTH_PT = 595.28
 A4_HEIGHT_PT = 841.89
 MAX_TEXT_CHARS = 25000
@@ -235,8 +236,8 @@ def generate_case_brief(raw_text: str, page_images: Optional[List[str]] = None) 
             else:
                 contents = f"{base_prompt}\nJudgment Text:\n{text}"
 
-            resp = client.models.generate_content(
-                model=MODEL_NAME,
+            resp, used_model = generate_content_with_fallback(
+                client,
                 contents=contents,
                 config=types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json"),
             )
@@ -244,6 +245,7 @@ def generate_case_brief(raw_text: str, page_images: Optional[List[str]] = None) 
             if parsed and (parsed.get("facts") or parsed.get("held") or parsed.get("title_citation")):
                 return {
                     "ai_used": True,
+                    "model": used_model,
                     "vision_used": bool(img_blobs),
                     "brief": {
                         "title_citation": str(parsed.get("title_citation") or "Case Brief").strip(),
@@ -574,14 +576,14 @@ def convert_law_section(query: str) -> Dict[str, Any]:
                 "If the section does not exist in IPC/CrPC/IEA/BNS/BNSS/BSA, return {\"results\": []}.\n"
                 f"Query: {q}"
             )
-            resp = client.models.generate_content(
-                model=MODEL_NAME,
+            resp, used_model = generate_content_with_fallback(
+                client,
                 contents=prompt,
                 config=types.GenerateContentConfig(temperature=0.0, response_mime_type="application/json"),
             )
             data = _extract_json(resp.text or "")
             if data and isinstance(data.get("results"), list) and data["results"]:
-                return {"results": data["results"][:5], "engine": "gemini", "ai_used": True}
+                return {"results": data["results"][:5], "engine": "gemini", "model": used_model, "ai_used": True}
         except Exception:
             pass
 
@@ -648,8 +650,8 @@ def extract_list_of_dates(raw_text: str, page_images: Optional[List[str]] = None
             else:
                 contents = f"{base_prompt}\nDocument Text:\n{text}"
 
-            resp = client.models.generate_content(
-                model=MODEL_NAME,
+            resp, used_model = generate_content_with_fallback(
+                client,
                 contents=contents,
                 config=types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json"),
             )
@@ -664,6 +666,7 @@ def extract_list_of_dates(raw_text: str, page_images: Optional[List[str]] = None
                     return {
                         "events": _sort_events_chronologically(events[:40]),
                         "ai_used": True,
+                        "model": used_model,
                         "vision_used": bool(img_blobs),
                     }
         except Exception:

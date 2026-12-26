@@ -1,6 +1,6 @@
 """
 eMunshi — Judgment Finder (Case Law & Compilation)
-Primary Engine: Gemini 2.5 Flash + Google Search Grounding (google-genai SDK).
+Primary Engine: Gemini (ordered model fallback chain) + Google Search Grounding.
 Fallback Engine: Curated library of 32+ landmark Indian Supreme Court judgments
 with fuzzy keyword matching (no scraping, no HTTP 403, no external kanoon links).
 Exports clean, unbranded A4 Times-Roman PDFs with instant zero-retention cleanup.
@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pymupdf as fitz  # PyMuPDF
 from dotenv import load_dotenv
 
+from .gemini_client import generate_content_with_fallback, get_primary_gemini_model
 from .pdf_fonts import estimate_block_height, finalize_unicode_pdf, insert_rich_text
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ except Exception:
     types = None
     HAS_GENAI = False
 
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = get_primary_gemini_model()
 A4_WIDTH_PT = 595.28
 A4_HEIGHT_PT = 841.89
 
@@ -648,10 +649,10 @@ def _parse_gemini_results(raw_text: str, max_results: int) -> List[Dict[str, Any
 
 def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tuple[Optional[List[Dict[str, Any]]], str, str]:
     """
-    Two-tier Gemini 2.5 Flash judgment lookup:
+    Two-tier Gemini judgment lookup (using the configured model fallback chain):
       1. Try Google Search Grounding first (returns engine='gemini_grounded').
       2. If Search Grounding fails (e.g., ClientError/quota on free API keys),
-         fall back cleanly to strict anti-hallucination gemini-2.5-flash JSON mode
+         fall back cleanly to strict anti-hallucination JSON mode
          (returns engine='gemini_knowledge').
     Returns (results_or_None, engine, error_reason).
     """
@@ -689,14 +690,14 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tupl
     )
 
     grounded_err = ""
-    # Tier 1: Gemini 2.5 Flash + Google Search Grounding
+    # Tier 1: Gemini (model fallback chain) + Google Search Grounding
     try:
         config = types.GenerateContentConfig(
             temperature=0.1,
             tools=[types.Tool(google_search=types.GoogleSearch())],
         )
-        response = client.models.generate_content(
-            model=MODEL_NAME,
+        response, _ = generate_content_with_fallback(
+            client,
             contents=base_prompt,
             config=config,
         )
@@ -710,16 +711,16 @@ def _search_gemini_grounded(query: str, mode: str, max_results: int = 5) -> Tupl
         grounded_err = "empty_or_invalid_grounded_json"
     except Exception as exc:
         grounded_err = exc.__class__.__name__
-        logger.warning("Gemini grounded search unavailable (%s); trying standard Gemini 2.5 Flash.", grounded_err)
+        logger.warning("Gemini grounded search unavailable (%s); trying standard Gemini JSON mode.", grounded_err)
 
-    # Tier 2: Standard Gemini 2.5 Flash JSON mode (works cleanly on free tier keys!)
+    # Tier 2: Standard Gemini JSON mode (model fallback chain)
     try:
         config2 = types.GenerateContentConfig(
             temperature=0.05,
             response_mime_type="application/json",
         )
-        response2 = client.models.generate_content(
-            model=MODEL_NAME,
+        response2, _ = generate_content_with_fallback(
+            client,
             contents=base_prompt,
             config=config2,
         )
