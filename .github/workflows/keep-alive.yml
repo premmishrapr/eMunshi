@@ -1,8 +1,7 @@
-name: Keep Render Backend Alive
+name: Keep Render Backend Alive (Manual)
 
+# Scheduled cron disabled now that cron-job.org pings /api/health every 10 minutes.
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -13,32 +12,32 @@ concurrency:
 
 jobs:
   ping-render:
-    name: Ping Render /health
+    name: Ping Render /api/health
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
       - name: Ping eMunshi Render backend
         shell: bash
         run: |
-          PRIMARY_URL="https://emunshi-api.onrender.com/health"
-          FALLBACK_URL="https://emunshi-api.onrender.com/api/health"
+          PRIMARY_URL="https://emunshi-api.onrender.com/api/health"
+          FALLBACK_URL="https://emunshi-api.onrender.com/"
+          MAX_ATTEMPTS=4
 
-          echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Pinging ${PRIMARY_URL}"
-          if curl -fsS --max-time 30 "${PRIMARY_URL}"; then
-            echo ""
-            echo "Keep-alive ping succeeded."
-            exit 0
-          fi
+          for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+            echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Attempt ${attempt}/${MAX_ATTEMPTS}: pinging ${PRIMARY_URL}"
+            if curl -fsS --max-time 45 "${PRIMARY_URL}"; then
+              echo ""
+              echo "Keep-alive ping succeeded on attempt ${attempt}."
+              exit 0
+            fi
 
-          echo "Primary ping failed; retrying in 10s..."
-          sleep 10
-          if curl -fsS --max-time 30 "${PRIMARY_URL}"; then
-            echo ""
-            echo "Retry ping succeeded."
-            exit 0
-          fi
+            echo "Attempt ${attempt} failed (transient 502/503 or timeout)."
+            if [ "${attempt}" -lt "${MAX_ATTEMPTS}" ]; then
+              echo "Sleeping 15s before retry..."
+              sleep 15
+            fi
+          done
 
-          echo "Retry failed; falling back to ${FALLBACK_URL}"
-          curl -fsS --max-time 30 "${FALLBACK_URL}"
-          echo ""
-          echo "Fallback ping succeeded."
+          echo "All ${MAX_ATTEMPTS} primary attempts failed; trying fallback ${FALLBACK_URL}"
+          curl -fsS --max-time 45 "${FALLBACK_URL}" > /dev/null
+          echo "Fallback ping succeeded (${FALLBACK_URL})."
