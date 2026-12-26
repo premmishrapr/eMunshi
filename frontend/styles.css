@@ -1079,16 +1079,114 @@ html, body {
 .footer {
   border-top: 1px solid var(--border);
   background: var(--bg-paper);
-  padding: 14px 0;
-  font-size: 11.5px;
+  padding: 16px 0;
+  font-size: 0.8125rem;
   color: var(--text-soft);
+  margin-top: 24px;
 }
 
 .footer-inner {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 8px 16px;
+}
+
+.footer-meta,
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.footer-sep {
+  color: var(--border-strong);
+}
+
+.footer-link,
+.footer-link-btn {
+  color: var(--text-muted);
+  text-decoration: none;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.footer-link:hover,
+.footer-link-btn:hover,
+.footer-link:focus-visible,
+.footer-link-btn:focus-visible {
+  color: var(--navy);
+  text-decoration: underline;
+  text-decoration-color: var(--gold);
+  text-underline-offset: 3px;
+}
+
+/* ---------- Legal Info Modal ---------- */
+.legal-modal-dialog {
+  max-width: 600px;
+}
+
+.legal-modal-body {
+  display: block;
+  overflow-y: auto;
+  overflow-x: hidden;
+  text-align: left;
+  padding: 18px 20px;
+  background: var(--bg-paper);
+  color: var(--text-main);
+  font-size: 0.9rem;
+  line-height: 1.65;
+}
+
+.legal-modal-body p {
+  margin: 0 0 10px;
+}
+
+.legal-modal-body h4 {
+  margin: 14px 0 6px;
+  font-size: 0.92rem;
+  color: var(--navy);
+}
+
+.legal-modal-body h4:first-child {
+  margin-top: 0;
+}
+
+.legal-modal-body ul {
+  margin: 4px 0 10px;
+  padding-left: 18px;
+}
+
+.legal-modal-body li {
+  margin-bottom: 5px;
+}
+
+.legal-modal-body a {
+  color: var(--navy);
+  text-decoration: underline;
+  text-decoration-color: var(--gold);
+  text-underline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .footer-inner {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .footer-meta .footer-sep {
+    display: none;
+  }
+  .footer-meta {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
 }
 
 /* ---------- Primary Tabs ---------- */

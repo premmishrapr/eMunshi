@@ -3,18 +3,54 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>eMunshi — Indian Court e-Filing &amp; Document Desk</title>
-  <meta name="description" content="Free zero-retention Indian Court e-Filing PDF desk, Judgment Finder, and Law Intern &amp; Student tools. Process PDFs, auto-bookmark scans, straighten tilted pages, redact Aadhaar/phone numbers, and convert IPC/CrPC/IEA to BNS/BNSS/BSA." />
-  <meta property="og:title" content="eMunshi — Indian Court e-Filing &amp; Document Desk" />
-  <meta property="og:description" content="Zero-retention browser-side e-Filing PDF desk, Case Law Finder, IPC↔BNS Converter, Case Briefs, Court Drafts &amp; Internship Diary." />
+  <title>eMunshi — Free Indian Court e-Filing PDF, Auto-Bookmarking &amp; Legal Intern Desk</title>
+  <meta name="description" content="Free zero-retention Indian Court e-Filing 3.0 PDF desk with AI visual auto-bookmarking, scan deskew, permanent redaction, annexure stamping, Judgment Finder, IPC/CrPC/IEA to BNS/BNSS/BSA converter, Case Briefs, List of Dates, and Legal Intern Desk." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://emunshi-in.web.app/" />
+  <meta property="og:title" content="eMunshi — Free Indian Court e-Filing PDF, Auto-Bookmarking &amp; Legal Intern Desk" />
+  <meta property="og:description" content="Free zero-retention browser-side e-Filing 3.0 PDF desk with AI auto-bookmarking, deskew, redaction, Judgment Finder, IPC↔BNS converter, Case Briefs, List of Dates &amp; Court Drafts." />
   <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="eMunshi" />
+  <meta property="og:locale" content="en_IN" />
   <meta property="og:url" content="https://emunshi-in.web.app/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="eMunshi — Free Indian Court e-Filing PDF, Auto-Bookmarking &amp; Legal Intern Desk" />
+  <meta name="twitter:description" content="Zero-retention Indian Court e-Filing 3.0 PDF desk, AI auto-bookmarking, Judgment Finder, IPC↔BNS converter &amp; Legal Intern Desk." />
   <meta name="theme-color" content="#1E293B" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "eMunshi",
+    "url": "https://emunshi-in.web.app/",
+    "description": "Free zero-retention Indian Court e-Filing 3.0 PDF desk with AI visual auto-bookmarking, scan deskew, permanent redaction, annexure stamping, Judgment Finder, and Legal Intern & Student tools.",
+    "applicationCategory": "BusinessApplication",
+    "applicationSubCategory": "Indian Court e-Filing & Legal Document Preparation",
+    "operatingSystem": "Web Browser",
+    "inLanguage": ["en", "hi"],
+    "isAccessibleForFree": true,
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "INR"
+    },
+    "featureList": [
+      "Browser-side Indian Court e-Filing 3.0 PDF merging and volume splitting",
+      "AI visual auto-bookmarking for scanned and typed court PDFs",
+      "Auto-deskew tilted scans and permanent black-box redaction",
+      "Court presets for District Court, High Court, Supreme Court, and NCLT",
+      "Annexure stamping and unbranded A4 Court Index generation",
+      "Indian Judgment Finder with clean A4 PDF export",
+      "IPC/CrPC/IEA to BNS/BNSS/BSA section converter",
+      "Case Brief generator, List of Dates maker, Court Drafts (.docx), Moot Memorial formatter, and Internship Diary PDF exporter"
+    ]
+  }
+  </script>
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600&family=Merriweather:wght@700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=5" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
   <!-- Top Header -->
@@ -347,16 +383,43 @@
     </section>
   </main>
 
-  <footer class="footer">
+  <footer class="footer" role="contentinfo">
     <div class="container footer-inner">
-      <span>eMunshi · Indian Court e-Filing &amp; Document Preparation Desk</span>
-      <span data-i18n="footerNote">Built for Advocates &amp; Court Clerks · Strict Zero-Retention Architecture</span>
+      <div class="footer-meta">
+        <span>© 2026 Prem Kumar Mishra. All rights reserved.</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span>Contact: <a class="footer-link" href="mailto:premkumarmishra.legal@gmail.com">premkumarmishra.legal@gmail.com</a></span>
+      </div>
+      <nav class="footer-links" aria-label="Legal information">
+        <button type="button" class="footer-link-btn" id="btnOpenPrivacy" data-i18n="footerPrivacy">Privacy Policy</button>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <button type="button" class="footer-link-btn" id="btnOpenTerms" data-i18n="footerTerms">Terms &amp; Disclaimer</button>
+      </nav>
     </div>
   </footer>
 
-  <script src="app.js?v=8"></script>
+  <!-- Legal Info Modal (Privacy Policy / Terms & Disclaimer) -->
+  <div id="legalModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="legalModalTitle">
+    <div class="modal-backdrop" id="legalModalBackdrop"></div>
+    <div class="modal-dialog legal-modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="legalModalTitle">Privacy Policy</h3>
+          <div class="field-hint" id="legalModalSub">eMunshi · Zero-Retention Legal Document Desk</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseLegalModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body legal-modal-body" id="legalModalBody"></div>
+      <div class="modal-footer">
+        <span class="field-hint">© 2026 Prem Kumar Mishra</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnCloseLegalModalFoot" data-i18n="modalClose">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=10"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-  <script src="instant-desk.js?v=6" defer></script>
+  <script src="instant-desk.js?v=7" defer></script>
 </body>
 </html>

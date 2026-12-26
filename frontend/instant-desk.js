@@ -444,6 +444,9 @@
         const ra = res.headers.get("Retry-After") || "30";
         return { bookmarks: [], ai_used: false, lastLabel, rateLimited: true, notice: `Rate limit reached; wait ${ra}s and click Resume AI Scan.` };
       }
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        return { bookmarks: [], ai_used: false, lastLabel, networkError: true, notice: `AI server is waking up (HTTP ${res.status}). Click Resume AI Scan.` };
+      }
       if (!res.ok) return { bookmarks: [], ai_used: false, lastLabel, notice: `AI server returned HTTP ${res.status}.` };
       return await res.json();
     } catch (err) {

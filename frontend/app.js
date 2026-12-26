@@ -45,6 +45,9 @@
       uploadDesc: "Loading instant local PDF engine…",
       pricingBar: "Free Launch Beta — Zero Storage, Unlimited Trial",
       footerNote: "Built for Advocates & Court Clerks · Strict Zero-Retention Architecture",
+      footerPrivacy: "Privacy Policy",
+      footerTerms: "Terms & Disclaimer",
+      modalClose: "Close",
       // Judgment Finder
       jdgHeading: "Judgment Finder & Case Law Compilation",
       jdgDesc: "Search verified Indian Supreme Court & High Court judgments by case facts or exact citation using Gemini Search Grounding and our curated landmark library.",
@@ -133,6 +136,9 @@
       uploadDesc: "लोकल PDF इंजन लोड हो रहा है…",
       pricingBar: "निःशुल्क लॉन्च बीटा — ज़ीरो स्टोरेज, असीमित ट्रायल",
       footerNote: "अधिवक्ताओं व कोर्ट क्लर्कों के लिए · सख्त ज़ीरो-रिटेंशन सुरक्षा",
+      footerPrivacy: "गोपनीयता नीति",
+      footerTerms: "शर्तें व अस्वीकरण",
+      modalClose: "बंद करें",
       // Judgment Finder
       jdgHeading: "निर्णय खोजक एवं केस लॉ संकलन",
       jdgDesc: "Gemini Search Grounding और हमारे प्रमुख सुप्रीम कोर्ट संग्रह से केस के तथ्यों या साइटेशन के आधार पर सत्यापित भारतीय निर्णय खोजें।",
@@ -216,6 +222,7 @@
   const state = {
     lang: "en",
     backendReady: false,
+    ocrAvailable: false,
     jdgMode: "facts",
     jdgResults: [],
     lastBrief: null,
@@ -276,6 +283,16 @@
         err.status = 429;
         throw err;
       }
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        const err = new Error(
+          state.lang === "hi"
+            ? `सर्वर अभी जाग रहा है (HTTP ${res.status})। कृपया कुछ सेकंड प्रतीक्षा करें और पुनः प्रयास करें।`
+            : `The server is waking up (HTTP ${res.status}). Please wait a few seconds and click Retry.`
+        );
+        err.isTransient = true;
+        err.status = res.status;
+        throw err;
+      }
       return res;
     } catch (err) {
       if (err && err.name === "AbortError") {
@@ -287,7 +304,7 @@
         tErr.isTimeout = true;
         throw tErr;
       }
-      if (err && err.isRateLimit) throw err;
+      if (err && (err.isRateLimit || err.isTransient)) throw err;
       if (err instanceof TypeError) {
         const nErr = new Error(
           state.lang === "hi"
@@ -612,8 +629,11 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         state.backendReady = true;
+        state.ocrAvailable = Boolean(data.ocr && data.ocr.available);
+        const pill = $("aiStatusPill");
+        if (pill && data.ai && data.ai.message) pill.title = data.ai.message;
         if (data.ai && data.ai.configured) {
-          setStatusPill("ok", "Gemini 2.5 Active");
+          setStatusPill("ok", "Gemini AI Active");
         } else {
           setStatusPill("fallback", "Local Desk Ready");
         }
@@ -694,10 +714,10 @@
 
       state.jdgResults = data.results || [];
       if (data.engine === "gemini_grounded") {
-        metaBar.innerHTML = `Engine: <code>Gemini 2.5 Flash + Google Search Grounding</code>`;
+        metaBar.innerHTML = `Engine: <code>Gemini AI + Google Search Grounding</code>`;
         metaBar.classList.remove("hidden");
       } else if (data.engine === "gemini_knowledge") {
-        metaBar.innerHTML = `Engine: <code>Gemini 2.5 Flash</code>`;
+        metaBar.innerHTML = `Engine: <code>Gemini AI</code>`;
         metaBar.classList.remove("hidden");
       } else if (data.engine === "local_library") {
         metaBar.innerHTML = `Engine: <code>Curated Landmark Library</code>`;
@@ -855,7 +875,7 @@
       if (hint) {
         hint.textContent = state.backendReady
           ? (prep.mode === "vision"
-              ? (state.lang === "hi" ? `Gemini Vision ${prep.images.length} स्कैन पन्ने पढ़ रहा है…` : `Reading ${prep.images.length} scanned page(s) with Gemini 2.5 Flash Vision…`)
+              ? (state.lang === "hi" ? `Gemini Vision ${prep.images.length} स्कैन पन्ने पढ़ रहा है…` : `Reading ${prep.images.length} scanned page(s) with Gemini Vision…`)
               : (state.lang === "hi" ? "AI विश्लेषण जारी है…" : "Analyzing judgment text…"))
           : wakingAiMsg();
       }
@@ -986,7 +1006,7 @@
         showNotice(
           state.lang === "hi"
             ? `Gemini Vision ${prep.images.length} स्कैन पन्ने पढ़ रहा है…`
-            : `Reading ${prep.images.length} scanned page(s) with Gemini 2.5 Flash Vision…`,
+            : `Reading ${prep.images.length} scanned page(s) with Gemini Vision…`,
           "info"
         );
       }
@@ -1213,6 +1233,97 @@
     }
   }
 
+  let lastLegalTrigger = null;
+
+  function getLegalModalContent(kind) {
+    const isHi = state.lang === "hi";
+    if (kind === "terms") {
+      return isHi
+        ? {
+            title: "शर्तें व अस्वीकरण (Terms & Disclaimer)",
+            sub: "eMunshi · उत्पादकता एवं दस्तावेज़ फ़ॉर्मेटिंग उपकरण",
+            html: `
+              <h4>1. उपकरण का उद्देश्य</h4>
+              <p>eMunshi एक लीगल-टेक उत्पादकता उपकरण है जिसे अधिवक्ताओं, कोर्ट क्लर्कों, विधि छात्रों और इंटर्नों की ई-फाइलिंग तैयारी और दस्तावेज़ फ़ॉर्मेटिंग में सहायता के लिए बनाया गया है।</p>
+              <h4>2. कोई कानूनी सलाह नहीं</h4>
+              <p>eMunshi द्वारा तैयार कोई भी सामग्री—जिसमें AI केस ब्रीफ, तिथियों की सूची, कानून धारा रूपांतरण, निर्णय सारांश या ड्राफ्ट टेम्पलेट शामिल हैं—<strong>कानूनी सलाह (legal advice) नहीं</strong> मानी जाएगी और इससे अधिवक्ता–मुवक्किल संबंध स्थापित नहीं होता।</p>
+              <h4>3. अंतिम सत्यापन की ज़िम्मेदारी</h4>
+              <p>किसी भी न्यायालय या न्यायाधिकरण में अंतिम फाइलिंग प्रस्तुत करने से पहले दस्तावेज़ों की सटीकता, साइटेशन, पेज नंबर, रिडक्शन, अनुलग्नक (Annexures) और न्यायालय के नियमों के अनुरूपता की जाँच करना पूरी तरह उपयोगकर्ता की ज़िम्मेदारी है।</p>
+              <h4>4. संपर्क</h4>
+              <p>सुझाव या सहायता के लिए संपर्क करें: <a href="mailto:premkumarmishra.legal@gmail.com">premkumarmishra.legal@gmail.com</a></p>
+            `,
+          }
+        : {
+            title: "Terms & Disclaimer",
+            sub: "eMunshi · Legal-Tech Productivity & Document Preparation Tool",
+            html: `
+              <h4>1. Purpose of the Tool</h4>
+              <p>eMunshi is a legal-tech productivity tool designed to assist advocates, court clerks, law students, and interns with e-filing preparation, PDF organization, and document formatting.</p>
+              <h4>2. Not Legal Advice</h4>
+              <p>Nothing provided or generated by eMunshi—including AI-assisted Case Briefs, Lists of Dates, IPC/CrPC/IEA ↔ BNS/BNSS/BSA mappings, judgment summaries, or draft templates—constitutes <strong>legal advice</strong> or creates an advocate–client relationship.</p>
+              <h4>3. User Responsibility</h4>
+              <p>Users are solely responsible for reviewing and verifying the accuracy, completeness, citations, page numbering, redactions, annexures, and registry compliance of all final court filings before submitting them to any court or tribunal.</p>
+              <h4>4. Support &amp; Inquiries</h4>
+              <p>For questions, feedback, or corrections, contact: <a href="mailto:premkumarmishra.legal@gmail.com">premkumarmishra.legal@gmail.com</a></p>
+            `,
+          };
+    }
+    return isHi
+      ? {
+          title: "गोपनीयता नीति (Privacy Policy)",
+          sub: "eMunshi · ज़ीरो-रिटेंशन गोपनीयता आर्किटेक्चर",
+          html: `
+            <h4>1. स्थानीय ब्राउज़र प्रोसेसिंग</h4>
+            <p>eMunshi की <strong>ज़ीरो-रिटेंशन (Zero-Retention)</strong> व्यवस्था के अंतर्गत PDF जोड़ना (merge), तिरछे स्कैन सीधे करना (deskew), स्थायी रिडक्शन (redaction), बुकमार्क और वॉल्यूम स्प्लिट सीधे आपके ब्राउज़र में ही होते हैं—आपकी फाइलें हमारे सर्वर पर अपलोड या सेव नहीं होतीं।</p>
+            <h4>2. AI Vision व केस ब्रीफ प्रोसेसिंग</h4>
+            <p>जब आप AI Vision Auto-Bookmarking, Case Brief, List of Dates या एक्सपोर्ट सुविधाओं का उपयोग करते हैं, तो केवल आवश्यक अस्थायी पृष्ठ/टेक्स्ट आपके अनुरोधित आउटपुट को तैयार करने के लिए प्रोसेस किए जाते हैं और <strong>स्थायी रूप से संग्रहित नहीं</strong> किए जाते।</p>
+            <h4>3. ब्राउज़र स्टोरेज (localStorage)</h4>
+            <p>भाषा प्राथमिकता और इंटर्नशिप डायरी की प्रविष्टियाँ केवल आपके अपने ब्राउज़र के <code>localStorage</code> में निजी रूप से सहेजी जाती हैं, जिन्हें आप कभी भी मिटा सकते हैं।</p>
+            <h4>4. गोपनीयता व सहायता संपर्क</h4>
+            <p>किसी भी गोपनीयता या सहायता अनुरोध के लिए ईमेल करें: <a href="mailto:premkumarmishra.legal@gmail.com">premkumarmishra.legal@gmail.com</a></p>
+          `,
+        }
+      : {
+          title: "Privacy Policy",
+          sub: "eMunshi · Zero-Retention Privacy Architecture",
+          html: `
+            <h4>1. Local Browser Processing</h4>
+            <p>Under eMunshi's <strong>Zero-Retention Privacy</strong> model, PDF assembly, merging, deskewing, permanent black-box redaction, annexure stamping, and volume splitting happen <strong>locally in your browser</strong>. Your full filing PDFs are never uploaded to or stored on our servers.</p>
+            <h4>2. AI Vision, Case Brief &amp; Exports</h4>
+            <p>When you choose AI Vision Auto-Bookmarking, Case Brief, List of Dates, or document export features, only the temporary pages or extracted text required to fulfill your request are processed solely to generate the requested output and are <strong>not permanently stored</strong>. Temporary server export directories are deleted immediately after delivery.</p>
+            <h4>3. Browser Storage</h4>
+            <p>Your language preference and Internship Diary entries are stored strictly in your own browser's <code>localStorage</code> so you retain control and can clear them at any time.</p>
+            <h4>4. Privacy &amp; Support Contact</h4>
+            <p>For privacy inquiries or support requests, contact: <a href="mailto:premkumarmishra.legal@gmail.com">premkumarmishra.legal@gmail.com</a></p>
+          `,
+        };
+  }
+
+  function openLegalModal(kind, triggerEl) {
+    const modal = $("legalModal");
+    if (!modal) return;
+    lastLegalTrigger = triggerEl || document.activeElement;
+    const data = getLegalModalContent(kind);
+    $("legalModalTitle").textContent = data.title;
+    $("legalModalSub").textContent = data.sub;
+    $("legalModalBody").innerHTML = data.html;
+    modal.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    const closeBtn = $("btnCloseLegalModal");
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeLegalModal() {
+    const modal = $("legalModal");
+    if (!modal || modal.classList.contains("hidden")) return;
+    modal.classList.add("hidden");
+    document.body.style.overflow = "";
+    if (lastLegalTrigger && typeof lastLegalTrigger.focus === "function") {
+      lastLegalTrigger.focus();
+    }
+    lastLegalTrigger = null;
+  }
+
   function goHome(e) {
     if (e) e.preventDefault();
     switchMainTab("filing");
@@ -1229,6 +1340,19 @@
     // Top-left Home logo button
     const homeBtn = $("home-btn");
     if (homeBtn) homeBtn.addEventListener("click", goHome);
+
+    // Global Footer Legal Modals
+    const btnPrivacy = $("btnOpenPrivacy");
+    const btnTerms = $("btnOpenTerms");
+    if (btnPrivacy) btnPrivacy.addEventListener("click", () => openLegalModal("privacy", btnPrivacy));
+    if (btnTerms) btnTerms.addEventListener("click", () => openLegalModal("terms", btnTerms));
+    ["btnCloseLegalModal", "btnCloseLegalModalFoot", "legalModalBackdrop"].forEach((id) => {
+      const node = $(id);
+      if (node) node.addEventListener("click", closeLegalModal);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeLegalModal();
+    });
 
     // Primary desk tabs
     $("tabFilingDesk").addEventListener("click", () => switchMainTab("filing"));
