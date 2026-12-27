@@ -283,10 +283,22 @@ def _extract_annexure_label(text: str, filename: str = "") -> str:
     return ""
 
 
+# Collapse internal spaces between digit runs (e.g. "400 94260013388" -> "40094260013388")
+_SPACED_DIGIT_ID_RE = re.compile(r"\b(?:\d{2,10}[ \t]+){1,3}\d{2,12}\b")
+
+
+def _collapse_spaced_digits(text: str) -> str:
+    """Normalize spaced numeric IDs (11-18 total digits) from OCR/handwritten text without touching dates."""
+    def _repl(m: re.Match[str]) -> str:
+        compact = re.sub(r"[ \t]+", "", m.group(0))
+        return compact if 11 <= len(compact) <= 18 else m.group(0)
+    return _SPACED_DIGIT_ID_RE.sub(_repl, text or "")
+
+
 def _extract_generic_ids(text: str, filename: str = "") -> List[str]:
     found: List[str] = []
     seen = set()
-    hay = f"{filename}\n{(text or '')[:1800]}"
+    hay = _collapse_spaced_digits(f"{filename}\n{(text or '')[:1800]}")
     for prefix, pat in _ID_PATTERNS:
         for m in pat.finditer(hay):
             val = re.sub(r"[^A-Za-z0-9/\-]", "", m.group(1)).upper().strip("-/")
@@ -301,10 +313,11 @@ def _extract_generic_ids(text: str, filename: str = "") -> List[str]:
 
 
 def _extract_record_tokens(text: str, limit_chars: int = 1800) -> set[str]:
-    """Extract normalized slash-codes (e.g. DLJBD/R/2026/62396) and long numeric IDs (11-18 digits)."""
+    """Extract normalized slash-codes (e.g. DLJBD/R/2026/62396) and long numeric IDs (11-18 digits, collapsing spaces)."""
+    normalized = _collapse_spaced_digits((text or "")[:limit_chars])
     return {
         tok.upper().strip("/-")
-        for tok in _RECORD_TOKEN_RE.findall((text or "")[:limit_chars])
+        for tok in _RECORD_TOKEN_RE.findall(normalized)
         if any(c.isdigit() for c in tok)
     }
 
@@ -638,7 +651,7 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
         "original application", "memorandum of appeal", "petition under article",
         "application under section", "public grievances commission",
     )
-    if any(k in title_l for k in pleading_terms) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or any(k in fname_l for k in ("plaint", "petition", "writ", "bail", "suit", "written_statement", "rejoinder")):
+    if any(k in title_l for k in pleading_terms) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or re.search(r"(?<![a-z])(?:plaint|petition|writ|bail|suit|written_statement|rejoinder)(?![a-z])", fname_l):
         return "MAIN_PLEADING", 0.86
 
     # 13. Supporting ANNEXURE documentary cues
@@ -740,6 +753,8 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
             title = _first_meaningful_heading(pg.text, pg.source_name)
             if role == "INDEX":
                 title = "Index"
+                annex_lbl = ""
+                ids = []
             elif role == "MEMO_OF_PARTIES":
                 title = "Memo of Parties"
             elif role == "AUTHORIZATION" and "vakalat" in (pg.text + pg.source_name).lower():
@@ -877,6 +892,7 @@ def _classify_with_gemini_batch(groups: List[DocumentGroup]) -> Tuple[bool, Dict
         "Notes:\n"
         "- Fill index_rows ONLY if an INDEX group is present and lists filing rows.\n"
         "- For ANNEXURE groups, provide a crisp human-readable title (e.g. 'Sale Deed', 'Legal Notice', 'Speed Post Receipt').\n"
+        "- For handwritten/scanned slips, carefully transcribe any visible Complaint/Grievance/FIR/RTI/ARN ID into group_key with NO spaces inside digits (e.g. '40094260013388').\n"
         "- Never invent missing details.\n"
     ]
 
@@ -1048,8 +1064,8 @@ def _match_score(
     # (e.g. portals printing "RTI Request No." above an Appeal code like DEPT/A/2026/60924)
     row_rec_toks = _extract_record_tokens(part, limit_chars=400)
     rare_row_toks = row_rec_toks - common_tokens
-    head_rec_toks = _extract_record_tokens(head_txt, limit_chars=320)
-    body_rec_toks = _extract_record_tokens(body_txt, limit_chars=1800)
+    head_rec_toks = _extract_record_tokens(f"{group.group_key} {group.title}\n{head_txt}", limit_chars=520)
+    body_rec_toks = _extract_record_tokens(f"{group.group_key} {' '.join(group.source_names)}\n{body_txt}", limit_chars=2200)
     exact_rare_head_hit = bool(rare_row_toks and rare_row_toks.intersection(head_rec_toks))
     exact_rare_body_hit = bool(rare_row_toks and rare_row_toks.intersection(body_rec_toks))
 
@@ -1352,9 +1368,14 @@ def analyze_legal_bundle(
                     iso, disp = _parse_date_to_iso(ai_date)
                     if iso:
                         g.date_iso, g.date_display = iso, disp
-                ai_key = str(item.get("group_key") or "").strip()
-                if ai_key and not g.group_key:
-                    g.group_key = ai_key[:40]
+                ai_key = _collapse_spaced_digits(" ".join(str(item.get("group_key") or "").split()).strip())
+                if ai_key:
+                    if not g.group_key:
+                        g.group_key = ai_key[:40]
+                    for tk in _extract_record_tokens(f"{ai_key} {ai_title}", limit_chars=300):
+                        rid = f"REF:{tk}"
+                        if rid not in g.detected_ids:
+                            g.detected_ids.append(rid)
 
     court_name = str(ai_data.get("court_name") or "").strip()
     case_title = str(ai_data.get("case_title") or "").strip()
@@ -1381,19 +1402,23 @@ def analyze_legal_bundle(
         if p.is_duplicate
     ]
 
-    # Build preview items with estimated page ranges assuming duplicates skipped & 1-page Index
+    # Build preview items with post-Index body page ranges (Index itself is unnumbered)
     items_out: List[Dict[str, Any]] = []
-    cur_page = 1 if (mode == "index_first" and ordered_groups and ordered_groups[0].role == "INDEX") else 2
+    cur_body_page = 1
     for g in ordered_groups:
         kept_pages = [p for p in g.pages if not p.is_duplicate]
         total_pages = len(g.pages)
         p_count = len(kept_pages)
-        p_start = cur_page if p_count > 0 else 0
-        p_end = (cur_page + p_count - 1) if p_count > 0 else 0
-        if p_count > 0:
+        if g.role == "INDEX":
+            p_start, p_end = 0, 0
+            p_range = "Index"
+        elif p_count > 0:
+            p_start = cur_body_page
+            p_end = cur_body_page + p_count - 1
             p_range = f"{p_start}" if p_start == p_end else f"{p_start}–{p_end}"
-            cur_page += p_count
+            cur_body_page += p_count
         else:
+            p_start, p_end = 0, 0
             p_range = "Skipped (duplicate)"
 
         items_out.append({
@@ -1631,11 +1656,21 @@ def _overlay_links_on_uploaded_index(
 
 
 def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
+    """Render tiny, transparent, non-obstructive page number in top-right margin (no filled box)."""
     label = f"Page {current} of {total}"
     w = page.rect.width
-    rect = fitz.Rect(w - 135, 16, w - 22, 34)
-    page.draw_rect(rect, color=None, fill=(1, 1, 1), width=0)
-    page.insert_textbox(rect, label, fontsize=9.5, fontname="tiro", color=(0.15, 0.15, 0.15), align=fitz.TEXT_ALIGN_RIGHT)
+    fs = 8.5
+    fontname = "helv"
+    tw = fitz.get_text_length(label, fontname=fontname, fontsize=fs)
+    x = max(14.0, w - 14.0 - tw)
+    y = 13.5  # Safe top margin strip (<= 18pt height), zero background rectangle
+    page.insert_text(
+        fitz.Point(x, y),
+        label,
+        fontsize=fs,
+        fontname=fontname,
+        color=(0.133, 0.133, 0.133),  # #222222
+    )
 
 
 def _insert_source_page_lossless(out_doc: fitz.Document, src_cache: Dict[str, fitz.Document], pg: ExtractedPage) -> None:
@@ -1732,7 +1767,9 @@ def build_sorted_filing_pdf(
                 for g in body_groups:
                     if g.matched_index_row is not None:
                         p_start, p_end = group_start_pages[g.group_id]
-                        p_range = f"{p_start}" if p_start == p_end else f"{p_start}–{p_end}"
+                        b_start = p_start - index_page_count
+                        b_end = p_end - index_page_count
+                        p_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
                         s_no_disp = g.index_raw_prefix.rstrip(".") if g.index_has_numbering else ""
                         combined_entries.append((
                             g.index_row_order if g.index_row_order is not None else 999,
@@ -1763,7 +1800,9 @@ def build_sorted_filing_pdf(
                 # Mode B (Auto-generated INDEX): include every body document in sorted hierarchy order
                 for row_num, g in enumerate(body_groups, start=1):
                     p_start, p_end = group_start_pages[g.group_id]
-                    p_range = f"{p_start}" if p_start == p_end else f"{p_start}–{p_end}"
+                    b_start = p_start - index_page_count
+                    b_end = p_end - index_page_count
+                    p_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
                     part = g.title
                     if g.date_display and g.role == "ANNEXURE" and g.date_display not in part:
                         part = f"{part} (dt. {g.date_display})"
@@ -1868,10 +1907,11 @@ def build_sorted_filing_pdf(
         elif strict_index_only:
             links_added = _overlay_links_on_uploaded_index(out_doc, index_page_count, matched_targets)
 
-        # 4. Continuous clean pagination (Page X of N)
-        if enable_pagination:
-            for p_idx in range(total_pages):
-                _stamp_page_number(out_doc[p_idx], p_idx + 1, total_pages)
+        # 4. Continuous clean pagination strictly AFTER Index (Page 1 of M, transparent top-right margin)
+        body_total = total_pages - index_page_count
+        if enable_pagination and body_total > 0:
+            for p_idx in range(index_page_count, total_pages):
+                _stamp_page_number(out_doc[p_idx], p_idx - index_page_count + 1, body_total)
 
         # 5. Exact PDF Outline Bookmarks (TOC)
         if toc:

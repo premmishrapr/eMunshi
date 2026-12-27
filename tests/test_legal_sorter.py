@@ -135,8 +135,23 @@ def test_mode_b_auto_index_links_and_toc_sync() -> None:
         try:
             idx_text = doc[0].get_text("text")
             assert "INDEX" in idx_text
-            assert "Page 1 of 8" in idx_text
-            assert "Page 8 of 8" in doc[7].get_text("text")
+            # 1. Standard Indian Court Convention: INDEX page MUST be unnumbered!
+            assert "Page 1 of" not in idx_text, f"INDEX page must NOT have Page 1 stamp: {idx_text}"
+            # 2. First body page after INDEX is Page 1 of M (M = 8 - 1 = 7)
+            assert "Page 1 of 7" in doc[1].get_text("text")
+            assert "Page 7 of 7" in doc[7].get_text("text")
+            # 3. INDEX table displays post-Index body page numbers (1–2 for Complaint, 7 for Speed Post)
+            assert "1–2" in idx_text
+            assert "\n7\n" in idx_text or idx_text.rstrip().endswith("7") or " 7" in idx_text
+            # 4. Transparent page number stamp: NO opaque/white filled rect behind top-right corner
+            p_w = doc[1].rect.width
+            top_right_fills = [
+                dr for dr in doc[1].get_drawings()
+                if dr.get("fill") is not None
+                and dr["rect"].y0 <= 25
+                and dr["rect"].x1 >= p_w - 140
+            ]
+            assert not top_right_fills, f"Unexpected filled rectangle behind page number: {top_right_fills}"
 
             toc = doc.get_toc()
             links = doc[0].get_links()
@@ -145,7 +160,7 @@ def test_mode_b_auto_index_links_and_toc_sync() -> None:
             print("Mode B TOC:", toc)
             print("Mode B link targets:", sorted(link_targets), f"({len(links)} link rects)")
 
-            # Every generated body row has BOTH a bookmark AND clickable LINK_GOTO rects (3 for annexures, 2 for non-annexures)
+            # Every generated body row has BOTH a bookmark AND clickable LINK_GOTO rects pointing to physical pages
             assert toc[0][1] == "Index" and toc[0][2] == 1
             assert len(toc) == 1 + len(report["items"])  # 1:1 flat, no extra parent node
             assert link_targets == toc_body_pages == {2, 4, 5, 6, 7, 8}
@@ -339,9 +354,41 @@ def test_offline_fallback_and_api_roundtrip() -> None:
     print("OFFLINE_FALLBACK_AND_API_ROUNDTRIP_OK")
 
 
+def test_spaced_digit_id_grouping() -> None:
+    """Handwritten/OCR scans with spaces inside numeric IDs (e.g. '400 94260013388') group under their tracker row."""
+    with tempfile.TemporaryDirectory() as tmp:
+        idx_pdf = _make_text_pdf(os.path.join(tmp, "index.pdf"), [
+            "INDEX\n"
+            "1. Formal Complaint\n"
+            "2. Grievance No. 40094260013388 Tracker & Endorsements | Annexure E\n",
+        ])
+        comp_pdf = _make_text_pdf(os.path.join(tmp, "complaint.pdf"), [
+            "BEFORE THE HON'BLE COMMISSION\nFORMAL COMPLAINT\nMain pleading body.",
+        ])
+        tracker_pdf = _make_text_pdf(os.path.join(tmp, "tracker.pdf"), [
+            "Complaint Code : 40094260013388\nStatus: Under examination.",
+        ])
+        endorse_pdf = _make_text_pdf(os.path.join(tmp, "handwritten_slip.pdf"), [
+            "Endorsement Slip\nRef: 400 94260013388\nForwarded to JE/EE for inspection.",
+        ])
+        report = analyze_legal_bundle([
+            {"filename": "handwritten_slip.pdf", "path": endorse_pdf},
+            {"filename": "index.pdf", "path": idx_pdf},
+            {"filename": "tracker.pdf", "path": tracker_pdf},
+            {"filename": "complaint.pdf", "path": comp_pdf},
+        ], use_ai=False)
+        assert report["mode"] == "index_first"
+        annex_e = [it for it in report["items"] if "Annexure E" in (it.get("annexure_label") or "")]
+        assert len(annex_e) == 1, f"Expected Annexure E group, got {report['items']}"
+        assert annex_e[0]["kept_pages"] == 2, f"Expected spaced-digit slip merged into Annexure E (2 pages), got {annex_e[0]}"
+        assert not any(it.get("is_extra") for it in report["items"]), f"Slip should not fall to extra: {report['items']}"
+    print("SPACED_DIGIT_ID_GROUPING_OK")
+
+
 if __name__ == "__main__":
     test_mode_b_auto_index_links_and_toc_sync()
     test_mode_a_numbered_index_strict_toc_and_links()
     test_mode_a_unnumbered_index_no_invented_prefixes()
     test_offline_fallback_and_api_roundtrip()
+    test_spaced_digit_id_grouping()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")
