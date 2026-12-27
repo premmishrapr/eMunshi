@@ -1951,6 +1951,39 @@ html, body {
   margin: 18px 0;
 }
 
+.em-opt-featured {
+  grid-column: 1 / -1;
+  border-color: var(--navy);
+  background: var(--bg-page);
+}
+
+.em-sort-report {
+  margin-top: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+  background: var(--bg-paper);
+}
+
+.em-sort-report-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.em-sort-ok-line {
+  font-size: 0.82rem;
+  color: var(--ok-text);
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+}
+
 .em-primary-actions {
   display: flex;
   flex-wrap: wrap;

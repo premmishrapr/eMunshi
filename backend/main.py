@@ -108,6 +108,7 @@ app.add_middleware(
         "X-Request-ID",
         "X-Oversized-Count",
         "X-Bundle-File-Count",
+        "X-Total-Pages",
     ],
 )
 

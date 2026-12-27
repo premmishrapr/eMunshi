@@ -50,6 +50,8 @@
       emptySub: "Upload your Index, Petition, Affidavit, FIR, DAR, MLC, Vakalatnama, or Annexures to begin.",
       scanBtn: "Auto-Detect All Bookmarks",
       resumeBtn: "Resume AI Scan",
+      optAutoSortTitle: "Auto-Sort & Index like a Court Clerk (move Index to Page 1, remove duplicates & sync clickable bookmarks)",
+      optAutoSortSub: "Runs zero-retention sorting for Page-1 Index, duplicate removal, strict Index-only bookmarks & clickable links. Uncheck for plain local merge.",
       optBmTitle: "Clickable PDF Bookmarks",
       optBmSub: "Embeds e-Filing 3.0 PDF Outline sidebar",
       optDeskewTitle: "Auto-Straighten Tilted Scans",
@@ -92,6 +94,8 @@
       emptySub: "शुरू करने के लिए Index, Petition, Affidavit, FIR, DAR, MLC, Vakalatnama या Annexure अपलोड करें।",
       scanBtn: "सभी बुकमार्क ऑटो-डिटेक्ट करें",
       resumeBtn: "AI स्कैन आगे बढ़ाएँ",
+      optAutoSortTitle: "कोर्ट क्लर्क की तरह ऑटो-सॉर्ट और इंडेक्स करें (Index पेज 1 पर, डुप्लिकेट हटाएँ व क्लिकेबल बुकमार्क जोड़ें)",
+      optAutoSortSub: "पेज-1 Index, डुप्लिकेट हटाने, सटीक Index-आधारित बुकमार्क व क्लिकेबल लिंक के लिए ऑटो-सॉर्ट चलाएँ। सादे लोकल मर्ज के लिए अनचेक करें।",
       optBmTitle: "क्लिकेबल PDF बुकमार्क",
       optBmSub: "ई-फाइलिंग 3.0 PDF आउटलाइन साइडबार जोड़ता है",
       optDeskewTitle: "तिरछे स्कैन ऑटो-सीधे करें",
@@ -528,6 +532,7 @@
     let tempRedactBoxes = [];
     let redactBgCanvas = null;
     let isScanning = false;
+    let isExporting = false;
     let scanEpoch = 0;
     let resumeState = null; // { startFileIdx, startPageIdx, lastLabel }
 
@@ -589,6 +594,13 @@
           </div>
 
           <div class="em-opts">
+            <label class="toggle-card em-opt-featured">
+              <input id="emOptAutoSort" type="checkbox" checked />
+              <div>
+                <div class="toggle-title" id="emOptAutoSortTitle">${escHtml(L("optAutoSortTitle"))}</div>
+                <div class="toggle-sub" id="emOptAutoSortSub">${escHtml(L("optAutoSortSub"))}</div>
+              </div>
+            </label>
             <label class="toggle-card">
               <input id="emOptBookmarks" type="checkbox" checked />
               <div><div class="toggle-title" id="emOptBmTitle">${escHtml(L("optBmTitle"))}</div><div class="toggle-sub" id="emOptBmSub">${escHtml(L("optBmSub"))}</div></div>
@@ -615,6 +627,27 @@
             <button id="emPreviewBtn" class="btn btn-secondary btn-lg" type="button" disabled>${escHtml(L("previewBtn"))}</button>
             <button id="emDownloadBtn" class="btn btn-primary btn-lg" type="button" disabled>${escHtml(L("downloadBtn"))}</button>
             <button id="emOpenKitBtn" class="btn btn-secondary btn-lg" type="button">${window.eMunshiLang === "hi" ? "📋 ई-फाइलिंग रेडी किट →" : "📋 e-Filing Ready Kit →"}</button>
+          </div>
+
+          <div id="emSortReport" class="em-sort-report hidden" aria-live="polite">
+            <div class="em-sort-report-head">
+              <strong id="emSortReportTitle">Auto-Sort &amp; Index Summary</strong>
+              <span class="ek-size-badge ok" id="emSortModeBadge">Mode</span>
+            </div>
+            <div id="emSortWarnings"></div>
+            <div class="table-wrap" style="margin-top:8px;">
+              <table class="clean-table">
+                <thead>
+                  <tr>
+                    <th style="width:90px;">Pages</th>
+                    <th style="width:140px;">Role</th>
+                    <th>Particulars / Document</th>
+                    <th style="width:120px;">Annexure</th>
+                  </tr>
+                </thead>
+                <tbody id="emSortItemsBody"></tbody>
+              </table>
+            </div>
           </div>
 
           <div id="emBookmarksWrap" class="em-section em-bm-panel hidden">
@@ -724,6 +757,8 @@
       setTxt("emEmptySub", "emptySub");
       setTxt("emDeepScanBtn", "scanBtn");
       setTxt("emResumeScanBtn", "resumeBtn");
+      setTxt("emOptAutoSortTitle", "optAutoSortTitle");
+      setTxt("emOptAutoSortSub", "optAutoSortSub");
       setTxt("emOptBmTitle", "optBmTitle");
       setTxt("emOptBmSub", "optBmSub");
       setTxt("emOptDeskewTitle", "optDeskewTitle");
@@ -1653,6 +1688,7 @@
       customBookmarks = [];
       pagesDirty = false;
       $("emPreviewWrap").classList.add("hidden");
+      if ($("emSortReport")) $("emSortReport").classList.add("hidden");
       renderFileList();
       setStatus("");
     });
@@ -1943,14 +1979,170 @@
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     }
 
+    async function fetchSorterWithTimeout(url, options) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SMART_API_TIMEOUT_MS);
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        return res;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          throw new Error("Auto-Sort server timed out while waking up. Please click Download again or uncheck Auto-Sort for plain local merge.");
+        }
+        throw new Error("Could not reach the Auto-Sort server. Please retry in a moment or uncheck Auto-Sort for plain local merge.");
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function renderHomeSortReport(data, totalPages) {
+      const wrap = $("emSortReport");
+      if (!wrap) return;
+      const modeBadge = $("emSortModeBadge");
+      const warnBox = $("emSortWarnings");
+      const tbody = $("emSortItemsBody");
+      const items = Array.isArray(data.items) ? data.items : [];
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+      const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
+      const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
+      const extraCnt = items.filter((it) => it && it.is_extra).length;
+
+      const modeLabel = data.mode === "index_first"
+        ? "Mode: index_first (INDEX moved to Page 1)"
+        : "Mode: hierarchy_auto_index (Auto-generated Page-1 INDEX)";
+      if (modeBadge) {
+        modeBadge.textContent = `${modeLabel} · ${data.ai_used ? "AI" : "Rules"} · Missing: ${missCnt} · Dupes: ${dupCnt}${extraCnt ? ` · Extra: ${extraCnt}` : ""}`;
+        modeBadge.className = `ek-size-badge ${missCnt > 0 ? "warn" : "ok"}`;
+      }
+      if ($("emSortReportTitle")) {
+        $("emSortReportTitle").textContent = `Auto-Sort & Index Report${totalPages ? ` (${totalPages} pages)` : ""}`;
+      }
+      if (warnBox) {
+        if (warnings.length) {
+          warnBox.innerHTML = warnings
+            .map((w) => {
+              const sev = w.severity === "error" ? "error" : (w.severity === "info" ? "info" : "");
+              return `<div class="ls-warn-item ${sev}">${escHtml(w.message)}</div>`;
+            })
+            .join("");
+          warnBox.className = "ls-warnings";
+        } else {
+          warnBox.innerHTML = `<div class="em-sort-ok-line">No missing documents, duplicates, or extra files detected.</div>`;
+          warnBox.className = "";
+        }
+      }
+      if (tbody) {
+        tbody.innerHTML = items
+          .map((it) => {
+            const roleBadge = it.is_extra ? "warn" : "ok";
+            return `<tr>
+              <td><span class="field-hint">${escHtml(it.page_range || "")}</span></td>
+              <td><span class="ek-size-badge ${roleBadge}">${escHtml(it.role_label || it.role || "")}</span></td>
+              <td>${escHtml(it.title || "")}</td>
+              <td>${escHtml(it.annexure_label || "—")}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+      wrap.classList.remove("hidden");
+    }
+
+    async function runHomeAutoSortAndDownload() {
+      if (filesList.length > 30) {
+        setStatus("Auto-Sort supports up to 30 files per bundle. Uncheck Auto-Sort for plain local merge.", "err");
+        return;
+      }
+      for (const f of filesList) {
+        if (f.size > 25 * 1024 * 1024) {
+          setStatus(`${f.name} exceeds 25 MB Auto-Sort server limit. Uncheck Auto-Sort to merge locally.`, "err");
+          return;
+        }
+      }
+
+      setStatus("Auto-sorting documents, removing duplicates & syncing Index bookmarks… (Waking up AI engine if idle)", "info");
+      const form = new FormData();
+      form.append("use_ai", "true");
+      form.append("annexure_style", "P");
+      filesList.forEach((f) => {
+        // Non-PDF images are normalized to JPEG bytes by imageFileToInfo(); keep extension aligned for magic-byte check
+        const uploadName = f.isPdf ? f.name : f.name.replace(/\.[^.]+$/, "") + ".jpg";
+        const mime = f.isPdf ? "application/pdf" : "image/jpeg";
+        form.append("files", new Blob([f.bytes], { type: mime }), uploadName);
+      });
+
+      const analyzeRes = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/analyze`, {
+        method: "POST",
+        body: form,
+      });
+      if (!analyzeRes.ok) {
+        let msg = `Auto-Sort analysis failed (HTTP ${analyzeRes.status}).`;
+        try {
+          const j = await analyzeRes.json();
+          if (j && j.detail) msg = j.detail;
+        } catch (_) {}
+        if (analyzeRes.status === 429) msg = "AI rate limit reached. Please wait a minute and retry, or uncheck Auto-Sort for local merge.";
+        throw new Error(msg);
+      }
+
+      const data = await analyzeRes.json();
+      const items = Array.isArray(data.items) ? data.items : [];
+      renderHomeSortReport(data, "");
+
+      setStatus("Building sorted Court PDF with Page-1 Index, clickable links & bookmarks…", "info");
+      const buildRes = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/build`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_id: data.job_id,
+          court_name: data.court_name || "",
+          case_title: data.case_title || "",
+          item_order: items.map((it) => it.group_id),
+          overrides: {},
+          skip_duplicates: true,
+          enable_pagination: true,
+          replace_index: true,
+        }),
+      });
+      if (!buildRes.ok) {
+        let msg = `Could not build sorted PDF (HTTP ${buildRes.status}).`;
+        try {
+          const j = await buildRes.json();
+          if (j && j.detail) msg = j.detail;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+
+      const totalPages = buildRes.headers.get("X-Total-Pages") || "";
+      renderHomeSortReport(data, totalPages);
+      const pdfBytes = new Uint8Array(await buildRes.arrayBuffer());
+      downloadBytes(pdfBytes, "Sorted_Court_Filing.pdf");
+
+      const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
+      const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
+      const modeShort = data.mode === "index_first" ? "INDEX moved to Page 1" : "Auto-generated Page-1 INDEX";
+      setStatus(
+        `Downloaded Sorted_Court_Filing.pdf (${formatSize(pdfBytes.length)}${totalPages ? ` · ${totalPages} pages` : ""} · ${modeShort} · ${dupCnt} duplicate(s) skipped · ${missCnt} missing). Temp server files permanently deleted.`,
+        "ok"
+      );
+      const rep = $("emSortReport");
+      if (rep) rep.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
     async function exportFinalPdf() {
-      if (!filesList.length) return;
+      if (!filesList.length || isExporting) return;
+      isExporting = true;
       const dl1 = $("emDownloadBtn");
       const dl2 = $("emDownloadBtn2");
       dl1.disabled = true; if (dl2) dl2.disabled = true;
-      setStatus("Assembling court-ready PDF locally in your browser…", "info");
 
       try {
+        if ($("emOptAutoSort") && $("emOptAutoSort").checked) {
+          await runHomeAutoSortAndDownload();
+          return;
+        }
+
+        if ($("emSortReport")) $("emSortReport").classList.add("hidden");
+        setStatus("Assembling court-ready PDF locally in your browser…", "info");
         if (!pagesList.length || pagesDirty) syncPagesFromFiles();
         if (!pagesList.length) { setStatus("No pages available to export.", "err"); return; }
 
@@ -1996,6 +2188,7 @@
         console.error(err);
         setStatus("Could not build PDF: " + (err.message || "Unexpected error"), "err");
       } finally {
+        isExporting = false;
         dl1.disabled = filesList.length === 0;
         if (dl2) dl2.disabled = filesList.length === 0;
       }

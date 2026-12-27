@@ -39,10 +39,7 @@
       brandSub: "Indian Court e-Filing & Document Desk",
       privacyBanner: "🔒 Zero-Retention Privacy: PDFs are processed directly in your browser. Any AI/export temp files are permanently deleted instantly.",
       tabFiling: "e-Filing Desk",
-      tabSmartSort: "🧠 Auto-Sort & Index",
       tabFilingKit: "📋 e-Filing Ready Kit",
-      lsHeading: "Smart Auto-Sort & Auto-Index Engine",
-      lsDesc: "Upload any mixed court PDFs or scans (with or without an Index). Automatically classifies legal roles, skips exact/near-duplicate scans, sorts chronologically, builds an exact court-ready Page-1 INDEX, stamps Page X of N, and embeds PDF Bookmarks.",
       tabJudgments: "⚖️ Judgment Finder",
       tabIntern: "🎓 Intern & Student Desk",
       ekHeading: "e-Filing Ready Kit",
@@ -148,10 +145,7 @@
       brandSub: "भारतीय न्यायालय ई-फाइलिंग एवं दस्तावेज़ डेस्क",
       privacyBanner: "🔒 ज़ीरो-रिटेंशन गोपनीयता: PDF आपके ब्राउज़र में ही प्रोसेस होती है। AI/एक्सपोर्ट की अस्थायी फाइलें तुरंत स्थायी रूप से मिट जाती हैं।",
       tabFiling: "ई-फाइलिंग डेस्क",
-      tabSmartSort: "🧠 ऑटो-सॉर्ट व इंडेक्स",
       tabFilingKit: "📋 ई-फाइलिंग रेडी किट",
-      lsHeading: "स्मार्ट ऑटो-सॉर्ट व ऑटो-इंडेक्स इंजन",
-      lsDesc: "किसी भी क्रम में PDF या स्कैन अपलोड करें (इंडेक्स के साथ या बिना)। दस्तावेज़ भूमिका पहचानकर, डुप्लिकेट छोड़कर, सही कोर्ट क्रम व Page-1 इंडेक्स, Page X of N और बुकमार्क के साथ PDF बनाता है।",
       tabJudgments: "⚖️ निर्णय खोजक",
       tabIntern: "🎓 इंटर्न व छात्र डेस्क",
       ekHeading: "ई-फाइलिंग रेडी किट",
@@ -261,9 +255,6 @@
     ocrAvailable: false,
     inFlight: new Set(),
     ekFiles: [],
-    lsJobId: null,
-    lsItems: [],
-    lsWarnings: [],
     jdgMode: "facts",
     jdgResults: [],
     lastBrief: null,
@@ -767,202 +758,19 @@
 
   // ---------- Primary Tab Switching ----------
   function switchMainTab(tab) {
-    const isSort = tab === "sort";
     const isKit = tab === "kit";
     const isJdg = tab === "judgments";
     const isInt = tab === "intern";
-    const isFile = !isSort && !isKit && !isJdg && !isInt;
+    const isFile = !isKit && !isJdg && !isInt;
     $("tabFilingDesk").classList.toggle("active", isFile);
-    if ($("tabSmartSort")) $("tabSmartSort").classList.toggle("active", isSort);
     if ($("tabFilingKit")) $("tabFilingKit").classList.toggle("active", isKit);
     $("tabJudgmentFinder").classList.toggle("active", isJdg);
     $("tabInternDesk").classList.toggle("active", isInt);
     $("step1Section").classList.toggle("hidden", !isFile);
-    if ($("smartSortSection")) $("smartSortSection").classList.toggle("hidden", !isSort);
     if ($("filingKitSection")) $("filingKitSection").classList.toggle("hidden", !isKit);
     $("judgmentsSection").classList.toggle("hidden", !isJdg);
     $("internSection").classList.toggle("hidden", !isInt);
     showNotice("");
-  }
-
-  // ---------- Universal Smart Auto-Sort & Auto-Index ----------
-  async function runLegalSortAnalyze() {
-    if (state.inFlight.has("lsAnalyze")) return;
-    const input = $("lsFilesInput");
-    const files = Array.from((input && input.files) || []);
-    const notice = $("lsNotice");
-    if (!files.length) {
-      showNotice("Please select at least one PDF or image file to analyze.", "info");
-      return;
-    }
-    if (files.length > 30) {
-      showNotice("Maximum 30 files per sorting bundle.", "error");
-      return;
-    }
-    for (const f of files) {
-      const err = validateInternFile(f, [".pdf", ".jpg", ".jpeg", ".png", ".webp"], 25, 25);
-      if (err) {
-        showNotice(`${f.name}: ${err}`, "error");
-        return;
-      }
-    }
-
-    const btn = $("btnLsAnalyze");
-    state.inFlight.add("lsAnalyze");
-    setBtnBusy(btn, true, state.lang === "hi" ? "विश्लेषण जारी है…" : "Analyzing…");
-    if (notice) notice.classList.add("hidden");
-
-    try {
-      const form = new FormData();
-      form.append("use_ai", $("lsOptAi").checked ? "true" : "false");
-      form.append("annexure_style", $("lsAnnexStyle").value || "P");
-      files.forEach((f) => form.append("files", f));
-      const res = await apiFetch(`${API_BASE}/api/legal-sort/analyze`, { method: "POST", body: form }, API_TIMEOUT_MS);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Could not analyze filing bundle.");
-
-      state.lsJobId = data.job_id;
-      state.lsItems = Array.isArray(data.items) ? data.items : [];
-      state.lsWarnings = Array.isArray(data.warnings) ? data.warnings : [];
-      if ($("lsCourtName")) $("lsCourtName").value = data.court_name || "";
-      if ($("lsCaseTitle")) $("lsCaseTitle").value = data.case_title || "";
-      const modeBadge = $("lsModeBadge");
-      if (modeBadge) {
-        const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
-        const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
-        const modeTxt = data.mode === "index_first" ? "Mode: index_first (INDEX moved to Page 1)" : "Mode: hierarchy_auto_index";
-        modeBadge.textContent = `${modeTxt} · ${data.ai_used ? "AI" : "Rules"} · Missing: ${missCnt} · Dupes: ${dupCnt}`;
-      }
-      renderLegalSortAudit();
-      $("lsAuditWrap").classList.remove("hidden");
-    } catch (err) {
-      if (notice) showInlineNoticeWithRetry(notice, err.message, () => runLegalSortAnalyze());
-      else showNotice(err.message, "error", () => runLegalSortAnalyze());
-    } finally {
-      state.inFlight.delete("lsAnalyze");
-      setBtnBusy(btn, false, "", "Analyze & Auto-Sort Bundle");
-    }
-  }
-
-  function renderLegalSortAudit() {
-    const wBox = $("lsWarningsBox");
-    if (wBox) {
-      if (!state.lsWarnings.length) {
-        wBox.innerHTML = "";
-        wBox.classList.add("hidden");
-      } else {
-        wBox.innerHTML = state.lsWarnings
-          .map((w) => {
-            const sev = w.severity === "error" ? "error" : (w.severity === "info" ? "info" : "");
-            return `<div class="ls-warn-item ${sev}">${escapeHtml(w.message)}</div>`;
-          })
-          .join("");
-        wBox.classList.remove("hidden");
-      }
-    }
-
-    const tbody = $("lsItemsBody");
-    if (!tbody) return;
-    tbody.innerHTML = state.lsItems
-      .map(
-        (it, idx) => `
-        <tr data-gid="${escapeHtml(it.group_id)}">
-          <td>
-            <div class="ls-move-btns">
-              <button type="button" class="btn btn-ghost btn-xs ls-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="Move up">▲</button>
-              <button type="button" class="btn btn-ghost btn-xs ls-dn" data-idx="${idx}" ${idx === state.lsItems.length - 1 ? "disabled" : ""} aria-label="Move down">▼</button>
-            </div>
-          </td>
-          <td><span class="ek-size-badge ${it.is_extra ? "warn" : "ok"}">${escapeHtml(it.role_label || it.role)}</span></td>
-          <td><input type="text" class="text-input text-sm ls-title-inp" data-idx="${idx}" value="${escapeHtml(it.title)}" /></td>
-          <td><input type="text" class="text-input text-sm ls-annex-inp" data-idx="${idx}" value="${escapeHtml(it.annexure_label || "")}" placeholder="—" /></td>
-          <td><span class="field-hint">${escapeHtml(it.page_range || "")}</span></td>
-        </tr>`
-      )
-      .join("");
-
-    tbody.querySelectorAll(".ls-up").forEach((b) => {
-      b.addEventListener("click", () => {
-        const i = Number(b.dataset.idx);
-        if (i <= 0) return;
-        const tmp = state.lsItems[i - 1];
-        state.lsItems[i - 1] = state.lsItems[i];
-        state.lsItems[i] = tmp;
-        renderLegalSortAudit();
-      });
-    });
-    tbody.querySelectorAll(".ls-dn").forEach((b) => {
-      b.addEventListener("click", () => {
-        const i = Number(b.dataset.idx);
-        if (i >= state.lsItems.length - 1) return;
-        const tmp = state.lsItems[i + 1];
-        state.lsItems[i + 1] = state.lsItems[i];
-        state.lsItems[i] = tmp;
-        renderLegalSortAudit();
-      });
-    });
-    tbody.querySelectorAll(".ls-title-inp").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const i = Number(inp.dataset.idx);
-        if (state.lsItems[i]) state.lsItems[i].title = inp.value;
-      });
-    });
-    tbody.querySelectorAll(".ls-annex-inp").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const i = Number(inp.dataset.idx);
-        if (state.lsItems[i]) state.lsItems[i].annexure_label = inp.value;
-      });
-    });
-  }
-
-  async function runLegalSortBuild() {
-    if (!state.lsJobId || state.inFlight.has("lsBuild")) return;
-    const btn = $("btnLsBuildPdf");
-    state.inFlight.add("lsBuild");
-    setBtnBusy(btn, true, state.lang === "hi" ? "PDF तैयार हो रही है…" : "Building PDF…");
-    try {
-      const overrides = {};
-      state.lsItems.forEach((it) => {
-        overrides[it.group_id] = { title: it.title, annexure_label: it.annexure_label || "" };
-      });
-      const res = await apiFetch(
-        `${API_BASE}/api/legal-sort/build`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            job_id: state.lsJobId,
-            court_name: ($("lsCourtName") && $("lsCourtName").value.trim()) || "",
-            case_title: ($("lsCaseTitle") && $("lsCaseTitle").value.trim()) || "",
-            item_order: state.lsItems.map((it) => it.group_id),
-            overrides,
-            skip_duplicates: Boolean($("lsOptSkipDupes") && $("lsOptSkipDupes").checked),
-            enable_pagination: Boolean($("lsOptPaginate") && $("lsOptPaginate").checked),
-            replace_index: Boolean($("lsOptReplaceIdx") && $("lsOptReplaceIdx").checked),
-          }),
-        },
-        API_TIMEOUT_MS
-      );
-      if (!res.ok) {
-        let detail = "Could not build sorted PDF.";
-        try {
-          const j = await res.json();
-          if (j && j.detail) detail = j.detail;
-        } catch (_) {}
-        throw new Error(detail);
-      }
-      const totalPgs = res.headers.get("X-Total-Pages") || "";
-      const blob = await res.blob();
-      triggerDownload(blob, "Sorted_Court_Filing.pdf");
-      state.lsJobId = null; // Temp job deleted server-side immediately!
-      showToast(`Sorted_Court_Filing.pdf (${totalPgs} pages) ready & server copy deleted.`, "info");
-      showNotice(`Sorted Court PDF downloaded${totalPgs ? ` (${totalPgs} pages)` : ""}. Temporary server files permanently deleted.`, "info");
-    } catch (err) {
-      showNotice(err.message, "error", () => runLegalSortBuild());
-    } finally {
-      state.inFlight.delete("lsBuild");
-      setBtnBusy(btn, false, "", "⬇ Generate Sorted Court PDF");
-    }
   }
 
   // ---------- Phase 1: e-Filing Ready Kit ----------
@@ -2024,20 +1832,7 @@
 
     // Primary desk tabs
     $("tabFilingDesk").addEventListener("click", () => switchMainTab("filing"));
-    if ($("tabSmartSort")) $("tabSmartSort").addEventListener("click", () => switchMainTab("sort"));
     if ($("tabFilingKit")) $("tabFilingKit").addEventListener("click", () => switchMainTab("kit"));
-    if ($("btnLsAnalyze")) $("btnLsAnalyze").addEventListener("click", runLegalSortAnalyze);
-    if ($("btnLsBuildPdf")) $("btnLsBuildPdf").addEventListener("click", runLegalSortBuild);
-    if ($("btnLsReset")) {
-      $("btnLsReset").addEventListener("click", () => {
-        state.lsJobId = null;
-        state.lsItems = [];
-        state.lsWarnings = [];
-        if ($("lsFilesInput")) $("lsFilesInput").value = "";
-        if ($("lsAuditWrap")) $("lsAuditWrap").classList.add("hidden");
-        if ($("lsNotice")) $("lsNotice").classList.add("hidden");
-      });
-    }
     $("tabJudgmentFinder").addEventListener("click", () => switchMainTab("judgments"));
     $("tabInternDesk").addEventListener("click", () => switchMainTab("intern"));
     window.addEventListener("emunshi:openkit", () => {
