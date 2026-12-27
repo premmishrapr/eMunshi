@@ -533,6 +533,7 @@
     let redactBgCanvas = null;
     let isScanning = false;
     let isExporting = false;
+    let dlResetTimer = null;
     let scanEpoch = 0;
     let resumeState = null; // { startFileIdx, startPageIdx, lastLabel }
 
@@ -628,6 +629,7 @@
             <button id="emDownloadBtn" class="btn btn-primary btn-lg" type="button" disabled>${escHtml(L("downloadBtn"))}</button>
             <button id="emOpenKitBtn" class="btn btn-secondary btn-lg" type="button">${window.eMunshiLang === "hi" ? "📋 ई-फाइलिंग रेडी किट →" : "📋 e-Filing Ready Kit →"}</button>
           </div>
+          <div id="emDownloadHint" class="em-dl-hint hidden" role="status" aria-live="polite"></div>
 
           <div id="emSortReport" class="em-sort-report hidden" aria-live="polite">
             <div class="em-sort-report-head">
@@ -1689,6 +1691,7 @@
       pagesDirty = false;
       $("emPreviewWrap").classList.add("hidden");
       if ($("emSortReport")) $("emSortReport").classList.add("hidden");
+      setDownloadBtnState("idle", "");
       renderFileList();
       setStatus("");
     });
@@ -2047,19 +2050,84 @@
       wrap.classList.remove("hidden");
     }
 
+    function setDownloadHint(msg, type, withSpinner) {
+      const hint = $("emDownloadHint");
+      if (!hint) return;
+      if (!msg) {
+        hint.className = "em-dl-hint hidden";
+        hint.innerHTML = "";
+        return;
+      }
+      hint.className = "em-dl-hint" + (type ? " " + type : "");
+      hint.innerHTML = (withSpinner ? '<span class="spinner" aria-hidden="true"></span>' : "") + `<span>${escHtml(msg)}</span>`;
+    }
+
+    function setDownloadBtnState(mode, hintMsg, btnText) {
+      if (dlResetTimer) { clearTimeout(dlResetTimer); dlResetTimer = null; }
+      const dl1 = $("emDownloadBtn");
+      const dl2 = $("emDownloadBtn2");
+      const buttons = [
+        { el: dl1, idle: L("downloadBtn") },
+        { el: dl2, idle: L("downloadBtn2") },
+      ].filter((x) => x.el);
+
+      if (mode === "busy") {
+        buttons.forEach(({ el }) => {
+          el.disabled = true;
+          el.setAttribute("aria-busy", "true");
+          el.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>${escHtml(btnText || "Processing…")}</span>`;
+        });
+        setDownloadHint(hintMsg || "Reading & classifying documents…", "", true);
+      } else if (mode === "done") {
+        buttons.forEach(({ el }) => {
+          el.disabled = false;
+          el.removeAttribute("aria-busy");
+          el.textContent = "Download started ✓";
+        });
+        setDownloadHint(hintMsg || "Download started ✓", "ok", false);
+        dlResetTimer = setTimeout(() => {
+          setDownloadBtnState("idle", "");
+        }, 2400);
+      } else if (mode === "error") {
+        buttons.forEach(({ el, idle }) => {
+          el.disabled = filesList.length === 0;
+          el.removeAttribute("aria-busy");
+          el.textContent = idle;
+        });
+        setDownloadHint(hintMsg || "Could not build PDF.", "err", false);
+      } else {
+        buttons.forEach(({ el, idle }) => {
+          el.disabled = filesList.length === 0;
+          el.removeAttribute("aria-busy");
+          el.textContent = idle;
+        });
+        setDownloadHint("", "", false);
+      }
+    }
+
     async function runHomeAutoSortAndDownload() {
       if (filesList.length > 30) {
-        setStatus("Auto-Sort supports up to 30 files per bundle. Uncheck Auto-Sort for plain local merge.", "err");
+        const msg = "Auto-Sort supports up to 30 files per bundle. Uncheck Auto-Sort for plain local merge.";
+        setDownloadBtnState("error", msg);
+        setStatus(msg, "err");
         return;
       }
       for (const f of filesList) {
         if (f.size > 25 * 1024 * 1024) {
-          setStatus(`${f.name} exceeds 25 MB Auto-Sort server limit. Uncheck Auto-Sort to merge locally.`, "err");
+          const msg = `${f.name} exceeds 25 MB Auto-Sort server limit. Uncheck Auto-Sort to merge locally.`;
+          setDownloadBtnState("error", msg);
+          setStatus(msg, "err");
           return;
         }
       }
 
-      setStatus("Auto-sorting documents, removing duplicates & syncing Index bookmarks… (Waking up AI engine if idle)", "info");
+      // Step 1: 0 ms instant spinner + live status
+      setDownloadBtnState("busy", "Reading & classifying documents…", "Processing…");
+      setStatus("Reading & classifying documents…", "info");
+      let wakeTimer = setTimeout(() => {
+        setDownloadHint("Waking up eMunshi server, almost ready…", "", true);
+      }, 3000);
+
       const form = new FormData();
       form.append("use_ai", "true");
       form.append("annexure_style", "P");
@@ -2070,10 +2138,17 @@
         form.append("files", new Blob([f.bytes], { type: mime }), uploadName);
       });
 
-      const analyzeRes = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/analyze`, {
-        method: "POST",
-        body: form,
-      });
+      let analyzeRes;
+      try {
+        analyzeRes = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/analyze`, {
+          method: "POST",
+          body: form,
+        });
+      } finally {
+        clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+
       if (!analyzeRes.ok) {
         let msg = `Auto-Sort analysis failed (HTTP ${analyzeRes.status}).`;
         try {
@@ -2088,7 +2163,9 @@
       const items = Array.isArray(data.items) ? data.items : [];
       renderHomeSortReport(data, "");
 
-      setStatus("Building sorted Court PDF with Page-1 Index, clickable links & bookmarks…", "info");
+      // Step 2: Reuse job_id with zero file re-upload
+      setDownloadBtnState("busy", "Sorting, removing duplicates & building court PDF…", "Building PDF…");
+      setStatus("Sorting, removing duplicates & building court PDF…", "info");
       const buildRes = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/build`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2117,6 +2194,8 @@
       const pdfBytes = new Uint8Array(await buildRes.arrayBuffer());
       downloadBytes(pdfBytes, "Sorted_Court_Filing.pdf");
 
+      // Step 3: Confirmation badge + auto reset
+      setDownloadBtnState("done", "Download started ✓");
       const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
       const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
       const modeShort = data.mode === "index_first" ? "INDEX moved to Page 1" : "Auto-generated Page-1 INDEX";
@@ -2131,20 +2210,25 @@
     async function exportFinalPdf() {
       if (!filesList.length || isExporting) return;
       isExporting = true;
-      const dl1 = $("emDownloadBtn");
-      const dl2 = $("emDownloadBtn2");
-      dl1.disabled = true; if (dl2) dl2.disabled = true;
+      let succeeded = false;
+      let failedMsg = "";
 
       try {
         if ($("emOptAutoSort") && $("emOptAutoSort").checked) {
           await runHomeAutoSortAndDownload();
+          succeeded = true;
           return;
         }
 
         if ($("emSortReport")) $("emSortReport").classList.add("hidden");
+        setDownloadBtnState("busy", "Assembling court-ready PDF locally in your browser…", "Building PDF…");
         setStatus("Assembling court-ready PDF locally in your browser…", "info");
         if (!pagesList.length || pagesDirty) syncPagesFromFiles();
-        if (!pagesList.length) { setStatus("No pages available to export.", "err"); return; }
+        if (!pagesList.length) {
+          failedMsg = "No pages available to export.";
+          setStatus(failedMsg, "err");
+          return;
+        }
 
         // Embed custom bookmarks directly onto corresponding pages before export
         const exportItems = pagesList.map((p) => ({ ...p }));
@@ -2161,7 +2245,9 @@
         const full = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum);
         if (full.bytes.length <= maxBytes || exportItems.length <= 1) {
           downloadBytes(full.bytes, "court_ready_filing.pdf");
+          setDownloadBtnState("done", "Download started ✓");
           setStatus(`Downloaded court_ready_filing.pdf (${formatSize(full.bytes.length)} · ${full.pageCount} pages · ${full.bookmarkCount} bookmarks). Processed locally.`, "ok");
+          succeeded = true;
           return;
         }
 
@@ -2183,14 +2269,20 @@
           start = end;
           vol++;
         }
+        setDownloadBtnState("done", "Download started ✓");
         setStatus(`Bundle exceeded ${currentMaxMb()} MB — split cleanly into ${vol - 1} volume PDF(s) (Volume_1.pdf … Volume_${vol - 1}.pdf).`, "ok");
+        succeeded = true;
       } catch (err) {
         console.error(err);
-        setStatus("Could not build PDF: " + (err.message || "Unexpected error"), "err");
+        failedMsg = err.message || "Unexpected error";
+        setStatus("Could not build PDF: " + failedMsg, "err");
       } finally {
         isExporting = false;
-        dl1.disabled = filesList.length === 0;
-        if (dl2) dl2.disabled = filesList.length === 0;
+        if (!succeeded && failedMsg) {
+          setDownloadBtnState("error", failedMsg);
+        } else if (!succeeded) {
+          setDownloadBtnState("idle", "");
+        }
       }
     }
 

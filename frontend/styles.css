@@ -1991,6 +1991,37 @@ html, body {
   margin-top: 6px;
 }
 
+.em-dl-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  min-height: 20px;
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--navy);
+}
+
+.em-dl-hint.ok {
+  color: var(--ok-text);
+}
+
+.em-dl-hint.err {
+  color: var(--err-text);
+}
+
+.em-dl-hint .spinner {
+  border-color: rgba(30, 41, 59, 0.22);
+  border-top-color: var(--navy);
+}
+
+.em-primary-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
 .em-bm-panel {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);

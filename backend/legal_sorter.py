@@ -1323,6 +1323,20 @@ def _sort_groups(
 
 # -------------------- Public Step 1–4 Entrypoint: Analyze Bundle --------------------
 
+def _rules_high_confidence(groups: List[DocumentGroup]) -> bool:
+    """Skip redundant Gemini call when every page is digital and deterministic rules classified all groups cleanly."""
+    if not groups:
+        return True
+    if any(p.is_scanned for g in groups for p in g.pages):
+        return False
+    if any(g.role == "MISC_UNCLASSIFIED" or g.confidence < 0.78 for g in groups):
+        return False
+    idx_groups = [g for g in groups if g.role == "INDEX"]
+    if idx_groups and not any(p.extracted_index_rows for ig in idx_groups for p in ig.pages):
+        return False
+    return True
+
+
 def analyze_legal_bundle(
     file_entries: Sequence[Dict[str, str]],
     *,
@@ -1340,7 +1354,9 @@ def analyze_legal_bundle(
 
     ai_used = False
     ai_data: Dict[str, Any] = {}
-    if use_ai:
+    if use_ai and _rules_high_confidence(groups):
+        logger.info(json.dumps({"event": "legal_sorter_ai_skipped_high_conf", "groups": len(groups)}))
+    elif use_ai:
         ai_used, ai_data = _classify_with_gemini_batch(groups)
         if ai_used and isinstance(ai_data.get("groups"), list):
             by_id = {g.group_id: g for g in groups}
