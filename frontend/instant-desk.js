@@ -1132,6 +1132,7 @@
       $("emResumeScanBtn").classList.add("hidden");
       const myEpoch = ++scanEpoch;
       $("emDeepScanBtn").disabled = true;
+      $("emDeepScanBtn").setAttribute("aria-busy", "true");
 
       const doDeskew = Boolean($("emOptDeskew") && $("emOptDeskew").checked);
       let processed = 0;
@@ -1310,6 +1311,7 @@
         if (myEpoch === scanEpoch) {
           isScanning = false;
           $("emDeepScanBtn").disabled = filesList.length === 0;
+          $("emDeepScanBtn").setAttribute("aria-busy", "false");
           $("emResumeScanBtn").classList.toggle("hidden", !resumeState);
         }
       }
@@ -1662,9 +1664,11 @@
       for (const f of incoming) {
         if (filesList.some((x) => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) { skippedDup++; continue; }
         try {
+          if (f.size === 0) { errors.push(`${f.name} (empty file)`); continue; }
+          if (f.size > 60 * 1024 * 1024) { errors.push(`${f.name} (exceeds 60 MB browser safety limit)`); continue; }
           const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
           const isImg = (f.type && f.type.startsWith("image/")) || /\.(jpe?g|png|webp)$/i.test(f.name);
-          if (!isPdf && !isImg) { errors.push(`${f.name} (unsupported format)`); continue; }
+          if (!isPdf && !isImg) { errors.push(`${f.name} (unsupported format — use PDF, JPG, PNG, or WEBP)`); continue; }
           if (isPdf) {
             const rawBytes = new Uint8Array(await f.arrayBuffer());
             const pdfDoc = await window.pdfjsLib.getDocument({ data: rawBytes.slice(0) }).promise;

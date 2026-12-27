@@ -223,6 +223,7 @@
     lang: "en",
     backendReady: false,
     ocrAvailable: false,
+    inFlight: new Set(),
     jdgMode: "facts",
     jdgResults: [],
     lastBrief: null,
@@ -320,6 +321,78 @@
     }
   }
 
+  function setBtnBusy(btn, busy, busyLabel, idleLabel) {
+    if (!btn) return;
+    btn.disabled = busy;
+    btn.classList.toggle("is-loading", busy);
+    btn.setAttribute("aria-busy", busy ? "true" : "false");
+    if (busy && busyLabel) btn.textContent = busyLabel;
+    else if (!busy && idleLabel) btn.textContent = idleLabel;
+  }
+
+  function showToast(msg, type = "info", onRetry = null) {
+    const stack = $("toastStack");
+    if (!stack || !msg) return;
+    const toast = document.createElement("div");
+    toast.className = `toast ${type}`;
+    toast.setAttribute("role", type === "error" ? "alert" : "status");
+
+    const textEl = document.createElement("span");
+    textEl.className = "toast-text";
+    textEl.textContent = msg;
+    toast.appendChild(textEl);
+
+    const actions = document.createElement("div");
+    actions.className = "toast-actions";
+    if (typeof onRetry === "function") {
+      const rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.className = "btn btn-secondary btn-xs";
+      rBtn.textContent = t("retryBtn");
+      rBtn.addEventListener("click", () => {
+        toast.remove();
+        onRetry();
+      });
+      actions.appendChild(rBtn);
+    }
+    const xBtn = document.createElement("button");
+    xBtn.type = "button";
+    xBtn.className = "toast-close";
+    xBtn.setAttribute("aria-label", "Dismiss");
+    xBtn.textContent = "×";
+    xBtn.addEventListener("click", () => toast.remove());
+    actions.appendChild(xBtn);
+    toast.appendChild(actions);
+
+    stack.appendChild(toast);
+    while (stack.children.length > 3) stack.firstElementChild.remove();
+    const ttl = onRetry ? 10000 : 5500;
+    setTimeout(() => {
+      if (toast.isConnected) toast.remove();
+    }, ttl);
+  }
+
+  function validateInternFile(file, allowedExts, maxRawMb = 25, maxLocalPdfMb = 50) {
+    if (!file) return "";
+    const name = (file.name || "file").toLowerCase();
+    const matchedExt = allowedExts.find((ext) => name.endsWith(ext));
+    if (!matchedExt) {
+      return state.lang === "hi"
+        ? `असमर्थित फ़ाइल प्रकार। अनुमत: ${allowedExts.join(", ")}`
+        : `Unsupported file type. Allowed: ${allowedExts.join(", ")}.`;
+    }
+    const limitMb = matchedExt === ".pdf" ? maxLocalPdfMb : maxRawMb;
+    if (file.size === 0) {
+      return state.lang === "hi" ? "चुनी गई फ़ाइल खाली है।" : "The selected file is empty.";
+    }
+    if (file.size > limitMb * 1024 * 1024) {
+      return state.lang === "hi"
+        ? `फ़ाइल आकार ${limitMb} MB की सीमा से अधिक है। कृपया छोटी फ़ाइल चुनें या टेक्स्ट पेस्ट करें।`
+        : `File exceeds the ${limitMb} MB limit. Please choose a smaller file or paste text directly.`;
+    }
+    return "";
+  }
+
   function showNotice(msg, type = "info", onRetry = null) {
     const el = $("globalNotice");
     if (!el) return;
@@ -348,6 +421,9 @@
     }
     el.appendChild(row);
     el.classList.remove("hidden");
+    if (type === "error") {
+      showToast(msg, "error", onRetry);
+    }
   }
 
   function showInlineNoticeWithRetry(el, msg, onRetry) {
@@ -368,6 +444,7 @@
     }
     el.appendChild(row);
     el.classList.remove("hidden");
+    if (onRetry) showToast(msg, "error", onRetry);
   }
 
   function applyLanguage(lang, persist = true) {
@@ -683,9 +760,13 @@
       return;
     }
 
+    if (state.inFlight.has("jdg")) return;
+    state.inFlight.add("jdg");
     const btn = $("btnSearchJudgments");
     const spin = $("jdgSpinner");
     btn.disabled = true;
+    btn.classList.add("is-loading");
+    btn.setAttribute("aria-busy", "true");
     spin.classList.remove("hidden");
     noticeBar.classList.add("hidden");
     metaBar.classList.add("hidden");
@@ -736,7 +817,10 @@
       showInlineNoticeWithRetry(noticeBar, err.message || "Could not complete judgment search.", () => runJudgmentSearch());
     } finally {
       clearTimeout(wakeTimer);
+      state.inFlight.delete("jdg");
       btn.disabled = false;
+      btn.classList.remove("is-loading");
+      btn.setAttribute("aria-busy", "false");
       spin.classList.add("hidden");
     }
   }
@@ -843,6 +927,7 @@
   }
 
   async function runCaseBrief() {
+    if (state.inFlight.has("brief")) return;
     const btn = $("btnGenBrief");
     const file = $("cbFile").files[0];
     const text = $("cbText").value.trim();
@@ -851,8 +936,13 @@
       showNotice("Please upload a judgment PDF/TXT or paste text.", "info");
       return;
     }
-    btn.disabled = true;
-    btn.textContent = state.lang === "hi" ? "तैयार हो रहा है…" : "Generating…";
+    const fileErr = validateInternFile(file, [".pdf", ".docx", ".txt"]);
+    if (fileErr) {
+      showNotice(fileErr, "error");
+      return;
+    }
+    state.inFlight.add("brief");
+    setBtnBusy(btn, true, state.lang === "hi" ? "तैयार हो रहा है…" : "Generating…");
     el.innerHTML = `
       <div class="field-hint" id="cbWaitHint" style="margin-bottom:10px;">${escapeHtml(state.backendReady ? (state.lang === "hi" ? "केस ब्रीफ तैयार हो रहा है…" : "Preparing case brief…") : wakingAiMsg())}</div>
       <div class="skeleton skel-line lg w-60" style="margin-bottom:12px;"></div>
@@ -915,13 +1005,17 @@
       showNotice(err.message, "error", () => runCaseBrief());
     } finally {
       clearTimeout(wakeTimer);
-      btn.disabled = false;
-      btn.textContent = t("cbBtn");
+      state.inFlight.delete("brief");
+      setBtnBusy(btn, false, "", t("cbBtn"));
     }
   }
 
   async function exportCaseBrief(format) {
-    if (!state.lastBrief) return;
+    if (!state.lastBrief || state.inFlight.has("briefExport")) return;
+    state.inFlight.add("briefExport");
+    const btn = format === "pdf" ? $("btnCbPdf") : $("btnCbDocx");
+    const idleLabel = format === "pdf" ? t("exportPdf") : t("exportDocx");
+    setBtnBusy(btn, true, state.lang === "hi" ? "डाउनलोड हो रहा है…" : "Preparing…");
     try {
       const res = await apiFetch(`${API_BASE}/api/intern/case-brief/export`, {
         method: "POST",
@@ -933,13 +1027,20 @@
       triggerDownload(blob, `Case_Brief.${format}`);
     } catch (err) {
       showNotice(err.message, "error", () => exportCaseBrief(format));
+    } finally {
+      state.inFlight.delete("briefExport");
+      setBtnBusy(btn, false, "", idleLabel);
     }
   }
 
   async function runLawConvert(e, force = false) {
     if (e && typeof e.preventDefault === "function") e.preventDefault();
+    if (state.inFlight.has("law")) return;
     const query = $("lawQuery").value.trim();
     if (!force && state.lastLawQuery === query) return;
+    state.inFlight.add("law");
+    const btn = $("btnLawConvert");
+    setBtnBusy(btn, true, state.lang === "hi" ? "खोज रहे हैं…" : "Converting…");
     state.lastLawQuery = query;
     const notice = $("lawNotice");
     const tbody = $("lawTableBody");
@@ -976,10 +1077,14 @@
       state.lastLawQuery = null;
       tbody.innerHTML = "";
       showInlineNoticeWithRetry(notice, err.message, () => runLawConvert(null, true));
+    } finally {
+      state.inFlight.delete("law");
+      setBtnBusy(btn, false, "", t("lawBtn"));
     }
   }
 
   async function runListOfDates() {
+    if (state.inFlight.has("dates")) return;
     const btn = $("btnGenDates");
     const file = $("lodFile").files[0];
     const text = $("lodText").value.trim();
@@ -989,8 +1094,13 @@
       showNotice("Please upload a PDF/document or paste text with dates.", "info");
       return;
     }
-    btn.disabled = true;
-    btn.textContent = state.lang === "hi" ? "निकाला जा रहा है…" : "Extracting…";
+    const fileErr = validateInternFile(file, [".pdf", ".docx", ".txt"]);
+    if (fileErr) {
+      showNotice(fileErr, "error");
+      return;
+    }
+    state.inFlight.add("dates");
+    setBtnBusy(btn, true, state.lang === "hi" ? "निकाला जा रहा है…" : "Extracting…");
     wrap.classList.remove("hidden");
     renderTableSkeletons(tbody, 2, 4);
     const wakeTimer = setTimeout(() => {
@@ -1039,13 +1149,17 @@
       showNotice(err.message, "error", () => runListOfDates());
     } finally {
       clearTimeout(wakeTimer);
-      btn.disabled = false;
-      btn.textContent = t("lodBtn");
+      state.inFlight.delete("dates");
+      setBtnBusy(btn, false, "", t("lodBtn"));
     }
   }
 
   async function exportListOfDates(format) {
-    if (!state.lastDates.length) return;
+    if (!state.lastDates.length || state.inFlight.has("datesExport")) return;
+    state.inFlight.add("datesExport");
+    const btn = format === "pdf" ? $("btnLodPdf") : $("btnLodDocx");
+    const idleLabel = format === "pdf" ? t("exportPdf") : t("exportDocx");
+    setBtnBusy(btn, true, state.lang === "hi" ? "डाउनलोड हो रहा है…" : "Preparing…");
     try {
       const res = await apiFetch(`${API_BASE}/api/intern/list-of-dates/export`, {
         method: "POST",
@@ -1057,12 +1171,17 @@
       triggerDownload(blob, `List_of_Dates.${format}`);
     } catch (err) {
       showNotice(err.message, "error", () => exportListOfDates(format));
+    } finally {
+      state.inFlight.delete("datesExport");
+      setBtnBusy(btn, false, "", idleLabel);
     }
   }
 
   async function downloadInternDraft() {
+    if (state.inFlight.has("draft")) return;
+    state.inFlight.add("draft");
     const btn = $("btnDownloadDraft");
-    btn.disabled = true;
+    setBtnBusy(btn, true, state.lang === "hi" ? "तैयार हो रहा है…" : "Preparing .docx…");
     try {
       const payload = {
         draft_type: $("drfType").value,
@@ -1087,11 +1206,13 @@
     } catch (err) {
       showNotice(err.message, "error", () => downloadInternDraft());
     } finally {
-      btn.disabled = false;
+      state.inFlight.delete("draft");
+      setBtnBusy(btn, false, "", t("drfBtn"));
     }
   }
 
   async function formatMemorial() {
+    if (state.inFlight.has("memorial")) return;
     const btn = $("btnFormatMemorial");
     const file = $("memFile").files[0];
     const text = $("memText").value.trim();
@@ -1099,8 +1220,13 @@
       showNotice("Please upload a draft file or paste raw text.", "info");
       return;
     }
-    btn.disabled = true;
-    btn.textContent = state.lang === "hi" ? "फॉर्मेट हो रहा है…" : "Formatting…";
+    const fileErr = validateInternFile(file, [".docx", ".txt", ".pdf"], 25, 25);
+    if (fileErr) {
+      showNotice(fileErr, "error");
+      return;
+    }
+    state.inFlight.add("memorial");
+    setBtnBusy(btn, true, state.lang === "hi" ? "फॉर्मेट हो रहा है…" : "Formatting…");
     try {
       const form = new FormData();
       if (file) form.append("file", file);
@@ -1116,8 +1242,8 @@
     } catch (err) {
       showNotice(err.message, "error", () => formatMemorial());
     } finally {
-      btn.disabled = false;
-      btn.textContent = t("memBtn");
+      state.inFlight.delete("memorial");
+      setBtnBusy(btn, false, "", t("memBtn"));
     }
   }
 
@@ -1209,10 +1335,14 @@
   }
 
   async function exportDiaryPdf() {
+    if (state.inFlight.has("diaryExport")) return;
     if (!state.diaryEntries.length) {
       showNotice("Add at least one diary entry before exporting.", "info");
       return;
     }
+    state.inFlight.add("diaryExport");
+    const btn = $("btnExportDiaryPdf");
+    setBtnBusy(btn, true, state.lang === "hi" ? "PDF तैयार हो रही है…" : "Preparing PDF…");
     try {
       const res = await apiFetch(`${API_BASE}/api/intern/diary-pdf`, {
         method: "POST",
@@ -1230,6 +1360,9 @@
       triggerDownload(blob, "Internship_Diary.pdf");
     } catch (err) {
       showNotice(err.message, "error", () => exportDiaryPdf());
+    } finally {
+      state.inFlight.delete("diaryExport");
+      setBtnBusy(btn, false, "", t("dryExportBtn"));
     }
   }
 

@@ -1557,11 +1557,118 @@ html, body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .panel, .subtool-pane, .skeleton, .spinner {
+  .panel, .subtool-pane, .skeleton, .spinner, .toast {
     animation: none !important;
+    transition: none !important;
   }
   html {
     scroll-behavior: auto;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---------- Accessibility: Keyboard Focus & Busy States ---------- */
+.btn:focus-visible,
+.main-tab:focus-visible,
+.subtab-btn:focus-visible,
+.seg-btn:focus-visible,
+.chip-btn:focus-visible,
+.lang-btn:focus-visible,
+.text-input:focus-visible,
+.select-input:focus-visible,
+.textarea-input:focus-visible,
+.file-input-sm:focus-visible,
+.home-link:focus-visible,
+.toast-close:focus-visible {
+  outline: 2px solid var(--navy);
+  outline-offset: 2px;
+}
+
+.btn:disabled,
+.btn.is-loading {
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+
+.btn.is-loading {
+  cursor: wait;
+}
+
+/* ---------- Non-Blocking Toast Notifications ---------- */
+.toast-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-paper);
+  color: var(--text-main);
+  font-size: 0.84rem;
+  line-height: 1.45;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
+}
+
+.toast.error {
+  border-color: var(--err-border);
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.toast.info {
+  border-color: var(--border-strong);
+  background: var(--bg-paper);
+  color: var(--navy);
+}
+
+.toast-text {
+  flex: 1;
+}
+
+.toast-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.toast-close {
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  opacity: 0.72;
+}
+
+.toast-close:hover {
+  opacity: 1;
+}
+
+@media (max-width: 520px) {
+  .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    max-width: none;
   }
 }
 
@@ -1582,10 +1689,19 @@ html, body {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 16px;
+  min-height: 128px;
   background: var(--bg-paper);
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+#cbResult {
+  min-height: 140px;
+}
+
+.jdg-results {
+  min-height: 92px;
 }
 
 .skel-line { height: 13px; width: 100%; }

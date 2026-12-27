@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -66,6 +67,14 @@ from .processor import (
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
+logger = logging.getLogger("emunshi.api")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
 app = FastAPI(
     title="eMunshi — Indian Court e-Filing Desk",
     version="1.0.0",
@@ -87,14 +96,80 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Zero-Retention-Deleted", "X-Deletion-Timestamp", "X-Volume-Count", "X-File-Size-MB", "Retry-After"],
+    expose_headers=[
+        "X-Zero-Retention-Deleted",
+        "X-Deletion-Timestamp",
+        "X-Volume-Count",
+        "X-File-Size-MB",
+        "Retry-After",
+        "X-Request-ID",
+    ],
 )
+
+
+@app.middleware("http")
+async def structured_request_logging(request: Request, call_next):
+    """Lightweight structured request log (zero PII, query strings, or document content)."""
+    req_id = uuid.uuid4().hex[:12]
+    request.state.request_id = req_id
+    path = request.url.path
+    log_it = path.startswith("/api/") or path == "/health"
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+        if log_it:
+            logger.error(json.dumps({
+                "request_id": req_id,
+                "method": request.method,
+                "path": path,
+                "status": 500,
+                "duration_ms": dur_ms,
+                "error": exc.__class__.__name__,
+            }))
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error. Please retry.", "request_id": req_id},
+            headers={"X-Request-ID": req_id},
+        )
+    response.headers["X-Request-ID"] = req_id
+    if log_it:
+        dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+        logger.info(json.dumps({
+            "request_id": req_id,
+            "method": request.method,
+            "path": path,
+            "status": response.status_code,
+            "duration_ms": dur_ms,
+        }))
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    logger.error(json.dumps({
+        "request_id": req_id,
+        "method": request.method,
+        "path": request.url.path,
+        "status": 500,
+        "error": exc.__class__.__name__,
+    }))
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error. Please retry.", "request_id": req_id},
+        headers={"X-Request-ID": req_id},
+    )
 
 # -------------------- Lightweight In-Memory Per-IP Rate Limiter --------------------
 RATE_LIMIT_MAX_REQUESTS = 20
 RATE_LIMIT_EXPORT_MAX = 30
 RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_MAX_KEYS = 5000
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB hard cap per file on server endpoints
+ALLOWED_PROCESS_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
+ALLOWED_INTERN_EXTS = {".pdf", ".docx", ".txt"}
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: Dict[str, List[float]] = {}
 _LAST_RATE_SWEEP = 0.0
@@ -118,10 +193,14 @@ def _check_rate_limit(request: Request, bucket_prefix: str, max_req: int) -> Non
     key = f"{bucket_prefix}:{_get_client_ip(request)}"
 
     with _RATE_LOCK:
-        if now - _LAST_RATE_SWEEP > 120:
+        if now - _LAST_RATE_SWEEP > 120 or len(_RATE_BUCKETS) > RATE_LIMIT_MAX_KEYS:
             stale = [k for k, ts_list in _RATE_BUCKETS.items() if not ts_list or ts_list[-1] < cutoff]
             for k in stale:
                 _RATE_BUCKETS.pop(k, None)
+            if len(_RATE_BUCKETS) > RATE_LIMIT_MAX_KEYS:
+                overflow = len(_RATE_BUCKETS) - RATE_LIMIT_MAX_KEYS
+                for k in list(_RATE_BUCKETS.keys())[:overflow]:
+                    _RATE_BUCKETS.pop(k, None)
             _LAST_RATE_SWEEP = now
 
         bucket = [t for t in _RATE_BUCKETS.get(key, []) if t >= cutoff]
@@ -164,6 +243,40 @@ async def _read_upload_limited(upload: UploadFile, max_bytes: int = MAX_UPLOAD_B
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _validate_upload(
+    filename: str,
+    content_type: Optional[str],
+    data: bytes,
+    allowed_exts: set[str],
+) -> str:
+    """Validate extension, non-empty payload, and lightweight magic bytes without logging contents."""
+    safe_name = os.path.basename(filename or "upload")
+    ext = Path(safe_name).suffix.lower()
+    if ext not in allowed_exts:
+        allowed_lbl = ", ".join(sorted(allowed_exts))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext or 'unknown'}'. Allowed types: {allowed_lbl}.",
+        )
+    if not data:
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' is empty.")
+
+    head = data[:16]
+    if ext == ".pdf" and not head.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' is not a valid PDF document.")
+    if ext in (".jpg", ".jpeg") and not head.startswith(b"\xff\xd8\xff"):
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' is not a valid JPEG image.")
+    if ext == ".png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' is not a valid PNG image.")
+    if ext == ".webp" and not (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' is not a valid WEBP image.")
+    if ext == ".docx" and not head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' is not a valid DOCX document.")
+    if ext == ".txt" and b"\x00" in data[:1024]:
+        raise HTTPException(status_code=400, detail=f"File '{safe_name}' does not appear to be plain text.")
+    return ext
 
 # Ephemeral in-memory registry mapping job_id -> isolated temp dir state
 JOBS_LOCK = threading.Lock()
@@ -360,14 +473,10 @@ async def process_documents(
     try:
         for file_idx, upload in enumerate(files):
             filename = os.path.basename(upload.filename or f"document_{file_idx + 1}.jpg")
-            ext = Path(filename).suffix.lower()
-            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".pdf"):
-                continue
+            content = await _read_upload_limited(upload)
+            _validate_upload(filename, upload.content_type, content, ALLOWED_PROCESS_EXTS)
 
             save_path = os.path.join(uploads_dir, f"{file_idx}_{filename}")
-            content = await _read_upload_limited(upload)
-            if not content:
-                continue
             with open(save_path, "wb") as f:
                 f.write(content)
 
@@ -779,15 +888,16 @@ async def _read_uploaded_text_ephemeral(file: Optional[UploadFile], pasted_text:
     if file is not None and file.filename:
         tmp_dir = tempfile.mkdtemp(prefix="emunshi_in_")
         try:
-            save_path = os.path.join(tmp_dir, os.path.basename(file.filename))
+            safe_name = os.path.basename(file.filename)
             content = await _read_upload_limited(file)
-            if content:
-                with open(save_path, "wb") as f:
-                    f.write(content)
-                try:
-                    return extract_text_from_file(save_path, file.filename)
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc))
+            _validate_upload(safe_name, file.content_type, content, ALLOWED_INTERN_EXTS)
+            save_path = os.path.join(tmp_dir, safe_name)
+            with open(save_path, "wb") as f:
+                f.write(content)
+            try:
+                return extract_text_from_file(save_path, safe_name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         finally:
             safe_rmtree(tmp_dir)
     return (pasted_text or "").strip()
@@ -978,6 +1088,9 @@ def api_smart_bookmarks(req: SmartBookmarksRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="No page thumbnails provided.")
     if len(req.pages) > 12:
         raise HTTPException(status_code=400, detail="Maximum 12 pages per batch. Please chunk requests.")
+    for p in req.pages:
+        if len(p.imageBase64 or "") > 650_000:
+            raise HTTPException(status_code=413, detail=f"Thumbnail for page {p.pageNumber} exceeds size limit.")
     payload_pages = [{"pageNumber": p.pageNumber, "imageBase64": p.imageBase64} for p in req.pages]
     return detect_smart_bookmarks_from_images(payload_pages, last_label=req.lastLabel)
 
