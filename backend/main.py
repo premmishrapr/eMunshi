@@ -48,6 +48,7 @@ from .intern_tools import (
     generate_intern_draft_docx,
 )
 from .judgments import generate_judgment_pdf, search_judgments
+from .legal_sorter import analyze_legal_bundle, build_sorted_filing_pdf
 from .processor import (
     COURT_PRESETS,
     ProcessedPage,
@@ -1330,6 +1331,144 @@ async def api_efiling_kit_bundle(
     except Exception:
         safe_rmtree(export_dir)
         raise HTTPException(status_code=500, detail="Failed to prepare e-Filing Ready Kit ZIP bundle.")
+
+
+class LegalSortItemOverride(BaseModel):
+    title: Optional[str] = None
+    annexure_label: Optional[str] = None
+
+
+class LegalSortBuildRequest(BaseModel):
+    job_id: str
+    court_name: str = ""
+    case_title: str = ""
+    item_order: List[str] = Field(default_factory=list)
+    overrides: Dict[str, LegalSortItemOverride] = Field(default_factory=dict)
+    skip_duplicates: bool = True
+    enable_pagination: bool = True
+    replace_index: bool = True
+
+
+# -------------------- Universal Legal Filing & Auto-Indexing Engine --------------------
+
+@app.post("/api/legal-sort/analyze", dependencies=[Depends(rate_limit_ai)])
+async def api_legal_sort_analyze(
+    files: List[UploadFile] = File(...),
+    use_ai: bool = Form(True),
+    annexure_style: str = Form("P"),
+) -> Dict[str, Any]:
+    """
+    Analyze any mixed bundle of Indian legal PDFs/images, classify roles,
+    detect exact & near-duplicates, sort (Index-First or Expert Hierarchy),
+    and return a structured Sorting Audit Report for user review/reorder.
+    """
+    _sweep_expired_jobs()
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one PDF or image file.")
+    if len(files) > 30:
+        raise HTTPException(status_code=400, detail="Maximum 30 files per sorting bundle.")
+
+    temp_dir = tempfile.mkdtemp(prefix="emunshi_lsort_")
+    job_id = uuid.uuid4().hex
+    uploads_dir = os.path.join(temp_dir, "uploads")
+    os.makedirs(uploads_dir, exist_ok=True)
+    style = "alpha" if (annexure_style or "").strip().lower() == "alpha" else "P"
+
+    try:
+        entries: List[Dict[str, str]] = []
+        for idx, upload in enumerate(files):
+            safe_name = os.path.basename((upload.filename or f"document_{idx + 1}.pdf").replace("\\", "/"))
+            content = await _read_upload_limited(upload)
+            _validate_upload(safe_name, upload.content_type, content, ALLOWED_PROCESS_EXTS)
+            save_path = os.path.join(uploads_dir, f"{idx:02d}_{safe_name}")
+            with open(save_path, "wb") as f:
+                f.write(content)
+            entries.append({"path": save_path, "filename": safe_name})
+
+        report = analyze_legal_bundle(entries, use_ai=use_ai, annexure_style=style)
+        groups = report.pop("_groups")
+        with JOBS_LOCK:
+            JOBS[job_id] = {
+                "kind": "legal_sort",
+                "temp_dir": temp_dir,
+                "created_at": time.time(),
+                "groups": groups,
+                "mode": report.get("mode") or "hierarchy_auto_index",
+                "missing_items": report.get("missing_items") or [],
+                "court_name": report.get("court_name") or "",
+                "case_title": report.get("case_title") or "",
+            }
+
+        return {"job_id": job_id, "zero_retention": True, **report}
+    except HTTPException:
+        safe_rmtree(temp_dir)
+        raise
+    except ValueError as exc:
+        safe_rmtree(temp_dir)
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        safe_rmtree(temp_dir)
+        raise HTTPException(status_code=500, detail="Failed to analyze legal filing bundle.")
+
+
+@app.post("/api/legal-sort/build", dependencies=[Depends(rate_limit_export)])
+async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: BackgroundTasks):
+    """
+    Build the final sorted, paginated (Page X of N), bookmarked court PDF
+    with an accurate Page-1 INDEX, then delete the isolated temp directory instantly.
+    """
+    _sweep_expired_jobs()
+    with JOBS_LOCK:
+        job = JOBS.get(req.job_id)
+    if not job or job.get("kind") != "legal_sort":
+        raise HTTPException(status_code=404, detail="Sorting session expired or not found. Please re-upload files.")
+
+    temp_dir = job["temp_dir"]
+    try:
+        groups = list(job["groups"])
+        by_id = {g.group_id: g for g in groups}
+        if req.item_order:
+            reordered = [by_id[gid] for gid in req.item_order if gid in by_id]
+            for g in groups:
+                if g.group_id not in req.item_order:
+                    reordered.append(g)
+        else:
+            reordered = groups
+
+        ov_dict = {
+            gid: ov.model_dump(exclude_none=True)
+            for gid, ov in req.overrides.items()
+        }
+        out_path = os.path.join(temp_dir, "Sorted_Court_Filing.pdf")
+        meta = build_sorted_filing_pdf(
+            reordered,
+            out_path,
+            court_name=req.court_name or job.get("court_name") or "",
+            case_title=req.case_title or job.get("case_title") or "",
+            missing_items=job.get("missing_items") or [],
+            skip_duplicates=req.skip_duplicates,
+            enable_pagination=req.enable_pagination,
+            replace_index=req.replace_index,
+            overrides=ov_dict,
+            mode=job.get("mode"),
+        )
+        background_tasks.add_task(_cleanup_job, req.job_id)
+        return FileResponse(
+            out_path,
+            media_type="application/pdf",
+            filename="Sorted_Court_Filing.pdf",
+            background=background_tasks,
+            headers={
+                "X-Zero-Retention-Deleted": "true",
+                "X-Total-Pages": str(meta["total_pages"]),
+            },
+        )
+    except HTTPException:
+        _cleanup_job(req.job_id)
+        raise
+    except Exception:
+        _cleanup_job(req.job_id)
+        raise HTTPException(status_code=500, detail="Failed to build sorted court PDF.")
 
 
 # -------------------- Static Frontend Hosting --------------------

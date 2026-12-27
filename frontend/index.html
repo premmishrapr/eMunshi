@@ -50,7 +50,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600&family=Merriweather:wght@700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=9" />
+  <link rel="stylesheet" href="styles.css?v=10" />
 </head>
 <body>
   <!-- Top Header -->
@@ -88,6 +88,7 @@
   <nav class="main-tabs-wrap" aria-label="Workspace mode">
     <div class="container main-tabs">
       <button type="button" class="main-tab active" id="tabFilingDesk" data-tab="filing" data-i18n="tabFiling">e-Filing Desk</button>
+      <button type="button" class="main-tab" id="tabSmartSort" data-tab="sort" data-i18n="tabSmartSort">🧠 Auto-Sort &amp; Index</button>
       <button type="button" class="main-tab" id="tabFilingKit" data-tab="kit" data-i18n="tabFilingKit">📋 e-Filing Ready Kit</button>
       <button type="button" class="main-tab" id="tabJudgmentFinder" data-tab="judgments" data-i18n="tabJudgments">⚖️ Judgment Finder</button>
       <button type="button" class="main-tab" id="tabInternDesk" data-tab="intern" data-i18n="tabIntern">🎓 Intern &amp; Student Desk</button>
@@ -108,6 +109,78 @@
         <div class="skeleton skel-line lg w-60"></div>
         <div class="skeleton skel-line w-85"></div>
         <div class="skeleton skel-line w-40"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 1A: UNIVERSAL SMART AUTO-SORT & INDEX ==================== -->
+    <section id="smartSortSection" class="panel hidden">
+      <div class="panel-header">
+        <h1 class="page-title" data-i18n="lsHeading">Smart Auto-Sort &amp; Auto-Index Engine</h1>
+        <p class="page-desc" data-i18n="lsDesc">
+          Upload any mixed court PDFs or scans (with or without an Index). Automatically classifies legal roles, skips exact/near-duplicate scans, sorts chronologically, builds an exact court-ready Page-1 INDEX, stamps Page X of N, and embeds PDF Bookmarks.
+        </p>
+      </div>
+
+      <div class="ek-party-card">
+        <div class="field-group">
+          <label class="field-label" for="lsFilesInput">Upload Mixed PDFs / Scanned Images (up to 30 files, 25 MB each)</label>
+          <input type="file" id="lsFilesInput" class="file-input-sm" accept=".pdf,.jpg,.jpeg,.png,.webp" multiple />
+        </div>
+
+        <div class="ls-options-grid">
+          <label class="toggle-card"><input type="checkbox" id="lsOptAi" checked /><div><div class="toggle-title">AI Classification (Gemini)</div><div class="toggle-sub">Falls back to deterministic rules if offline</div></div></label>
+          <label class="toggle-card"><input type="checkbox" id="lsOptSkipDupes" checked /><div><div class="toggle-title">Auto-Skip Duplicate Pages</div><div class="toggle-sub">Text SHA-256 + scanned perceptual dhash</div></div></label>
+          <label class="toggle-card"><input type="checkbox" id="lsOptPaginate" checked /><div><div class="toggle-title">Stamp Page X of N</div><div class="toggle-sub">Clean top-right continuous numbering</div></div></label>
+          <label class="toggle-card"><input type="checkbox" id="lsOptReplaceIdx" checked /><div><div class="toggle-title">Generate / Update Index</div><div class="toggle-sub">Exact court-style Page-1 INDEX table</div></div></label>
+        </div>
+
+        <div class="inline-actions" style="align-items:center;">
+          <label class="field-hint" for="lsAnnexStyle">Annexure Labels:</label>
+          <select id="lsAnnexStyle" class="select-input select-sm" style="width:auto;">
+            <option value="P">Annexure P-1, P-2…</option>
+            <option value="alpha">Annexure A, B…</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="btnLsAnalyze">Analyze &amp; Auto-Sort Bundle</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnLsReset">Reset</button>
+        </div>
+      </div>
+
+      <div id="lsNotice" class="inline-notice hidden"></div>
+
+      <div id="lsAuditWrap" class="hidden" style="margin-top:16px;">
+        <div class="ls-meta-head">
+          <div class="ek-field-split" style="flex:1;">
+            <div class="ek-field-main"><label for="lsCourtName">Court / Tribunal Name</label><input id="lsCourtName" class="text-input text-sm" type="text" placeholder="Auto-detected if present" /></div>
+            <div class="ek-field-main"><label for="lsCaseTitle">Case Title (Party v. Party)</label><input id="lsCaseTitle" class="text-input text-sm" type="text" placeholder="Auto-detected if present" /></div>
+          </div>
+          <span class="ek-size-badge ok" id="lsModeBadge">Auto-Index Mode</span>
+        </div>
+
+        <div id="lsWarningsBox" class="ls-warnings hidden"></div>
+
+        <div class="table-wrap" style="margin-top:12px;">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th style="width:74px;">Order</th>
+                <th style="width:140px;">Role</th>
+                <th>Document Title (Editable)</th>
+                <th style="width:130px;">Annexure Label</th>
+                <th style="width:105px;">Pages</th>
+              </tr>
+            </thead>
+            <tbody id="lsItemsBody"></tbody>
+          </table>
+        </div>
+
+        <div class="inline-actions" style="margin-top:14px;">
+          <button type="button" class="btn btn-primary btn-lg" id="btnLsBuildPdf">⬇ Generate Sorted Court PDF</button>
+          <span class="field-hint">Temp files are permanently deleted immediately after download.</span>
+        </div>
+      </div>
+
+      <div class="pricing-bar">
+        <span data-i18n="pricingBar">Free Launch Beta — Zero Storage, Unlimited Trial</span>
       </div>
     </section>
 
@@ -630,7 +703,7 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
-  <script src="app.js?v=12"></script>
+  <script src="app.js?v=13"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
   <script src="instant-desk.js?v=9" defer></script>

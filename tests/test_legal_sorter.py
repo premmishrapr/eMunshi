@@ -1,0 +1,347 @@
+"""
+Unit tests for backend/legal_sorter.py covering:
+  1. Mode B (Civil Suit, NO Index -> auto-generated clickable INDEX + 1:1 TOC + chronological annexures)
+  2. Mode A WITH numbering (replace_index=True AND replace_index=False with search_for() overlay ->
+     strict Index-only TOC preserving exact prefixes, missing row omitted, extra doc excluded, 1:1 LINK_GOTO sync)
+  3. Mode A WITHOUT numbering (unnumbered INDEX -> strict order, ZERO invented 1./2. prefixes, 1:1 LINK_GOTO sync)
+  4. Offline deterministic fallback mode (GEMINI_API_KEY unset) + FastAPI TestClient round-trip
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+import pymupdf as fitz
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.legal_sorter import analyze_legal_bundle, build_sorted_filing_pdf
+from backend.main import JOBS, app
+
+
+def _make_text_pdf(path: str, pages_text: list[str]) -> str:
+    doc = fitz.open()
+    for txt in pages_text:
+        p = doc.new_page(width=595.28, height=841.89)
+        p.insert_textbox(fitz.Rect(50, 60, 545, 790), txt, fontsize=11, fontname="tiro")
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _make_scan_pdf(path: str, seed_text: str, brightness_shift: int = 0) -> str:
+    bg = max(200, min(255, 250 + brightness_shift))
+    img = Image.new("RGB", (600, 840), (bg, bg, bg))
+    d = ImageDraw.Draw(img)
+    for i in range(6):
+        y = 120 + i * 95
+        d.rectangle([60, y, 520 - (i % 2) * 80, y + 18], fill=(20, 20, 20))
+    d.text((60, 60), seed_text, fill=(0, 0, 0))
+    doc = fitz.open()
+    p = doc.new_page(width=595.28, height=841.89)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    p.insert_image(fitz.Rect(20, 20, 575, 820), stream=buf.getvalue())
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _goto_targets(doc: fitz.Document, page_index: int = 0) -> set[int]:
+    """Return 1-based target pages of all fitz.LINK_GOTO links on the Index page."""
+    return {
+        lk["page"] + 1
+        for lk in doc[page_index].get_links()
+        if lk.get("kind") == fitz.LINK_GOTO and isinstance(lk.get("page"), int)
+    }
+
+
+def test_mode_b_auto_index_links_and_toc_sync() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        entries = [
+            {
+                "filename": "speed_post_receipt.pdf",
+                "path": _make_text_pdf(os.path.join(tmp, "speed_post_receipt.pdf"), [
+                    "INDIA POST SPEED POST RECEIPT\nConsignment No. ED123456789IN\nTrack Consignment proof of service dated 20.08.2024",
+                ]),
+            },
+            {
+                "filename": "legal_notice.pdf",
+                "path": _make_text_pdf(os.path.join(tmp, "legal_notice.pdf"), [
+                    "LEGAL NOTICE\nDated: 15.08.2024\nTo Shri Mohan Lal, demand notice calling upon repayment of dues.",
+                ]),
+            },
+            {
+                "filename": "sale_deed.pdf",
+                "path": _make_text_pdf(os.path.join(tmp, "sale_deed.pdf"), [
+                    "SALE DEED\nDated: 10.02.2022\nRegistered sale deed executed between ABC and XYZ for Plot No. 14.",
+                ]),
+            },
+            {
+                "filename": "vakalatnama.pdf",
+                "path": _make_text_pdf(os.path.join(tmp, "vakalatnama.pdf"), [
+                    "VAKALATNAMA\nIn the Court of Civil Judge, Saket\nI hereby appoint Adv. Rajesh Sharma as counsel.",
+                ]),
+            },
+            {
+                "filename": "affidavit.pdf",
+                "path": _make_text_pdf(os.path.join(tmp, "affidavit.pdf"), [
+                    "SUPPORTING AFFIDAVIT\nI, Ramesh Kumar, do hereby solemnly affirm and declare on oath that the plaint is true.",
+                ]),
+            },
+            {
+                "filename": "civil_plaint.pdf",
+                "path": _make_text_pdf(os.path.join(tmp, "civil_plaint.pdf"), [
+                    "IN THE COURT OF CIVIL JUDGE, SAKET\nRamesh Kumar v. Mohan Lal\nPLAINT\nSuit for recovery of possession and mesne profits. Page 1 content.",
+                    "Facts continued: Defendant defaulted despite repeated demands. Verification follows.",
+                ]),
+            },
+        ]
+
+        report = analyze_legal_bundle(entries, use_ai=False, annexure_style="P")
+        assert report["mode"] == "hierarchy_auto_index"
+        roles = [it["role"] for it in report["items"]]
+        assert roles == [
+            "MAIN_PLEADING",
+            "VERIFICATION_OR_AFFIDAVIT",
+            "AUTHORIZATION",
+            "ANNEXURE",
+            "ANNEXURE",
+            "PROOF_OF_SERVICE",
+        ], f"Unexpected order: {roles}"
+
+        annexes = [it for it in report["items"] if it["role"] == "ANNEXURE"]
+        assert annexes[0]["date_iso"] == "2022-02-10" and annexes[0]["annexure_label"] == "Annexure P-1"
+        assert annexes[1]["date_iso"] == "2024-08-15" and annexes[1]["annexure_label"] == "Annexure P-2"
+
+        out_pdf = os.path.join(tmp, "out_civil.pdf")
+        meta = build_sorted_filing_pdf(
+            report["_groups"], out_pdf,
+            court_name=report["court_name"], case_title=report["case_title"],
+            mode=report["mode"],
+        )
+        assert meta["total_pages"] == 8
+
+        doc = fitz.open(out_pdf)
+        try:
+            idx_text = doc[0].get_text("text")
+            assert "INDEX" in idx_text
+            assert "Page 1 of 8" in idx_text
+            assert "Page 8 of 8" in doc[7].get_text("text")
+
+            toc = doc.get_toc()
+            links = doc[0].get_links()
+            link_targets = _goto_targets(doc, 0)
+            toc_body_pages = {t[2] for t in toc[1:]}
+            print("Mode B TOC:", toc)
+            print("Mode B link targets:", sorted(link_targets), f"({len(links)} link rects)")
+
+            # Every generated body row has BOTH a bookmark AND clickable LINK_GOTO rects (3 for annexures, 2 for non-annexures)
+            assert toc[0][1] == "Index" and toc[0][2] == 1
+            assert len(toc) == 1 + len(report["items"])  # 1:1 flat, no extra parent node
+            assert link_targets == toc_body_pages == {2, 4, 5, 6, 7, 8}
+            assert len(links) == (4 * 2) + (2 * 3)  # 4 non-annex rows (part+page) + 2 annex rows (part+annex+page)
+        finally:
+            doc.close()
+    print("MODE_B_AUTO_INDEX_LINKS_AND_TOC_OK")
+
+
+def test_mode_a_numbered_index_strict_toc_and_links() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        scan1 = _make_scan_pdf(os.path.join(tmp, "scan_letter_1.pdf"), "SCANNED LETTER REF 441")
+        scan2 = _make_scan_pdf(os.path.join(tmp, "scan_letter_copy.pdf"), "SCANNED LETTER REF 441", brightness_shift=-4)
+        mixed_pdf = _make_text_pdf(os.path.join(tmp, "mixed_bundle.pdf"), [
+            "CONSUMER COMPLAINT\nComplaint under Section 35 of Consumer Protection Act.\nComplainant A v. Builder B.",
+            "INDEX\nS.No. | Particulars | Annexure | Page No.\n"
+            "1. Consumer Complaint\n"
+            "2. Agreement to Sell | Annexure A\n"
+            "3. Grievance Portal Record | Annexure B\n"
+            "4. Speed Post Receipt\n",
+        ])
+        portal_1 = _make_text_pdf(os.path.join(tmp, "portal_part1.pdf"), [
+            "GRIEVANCE PORTAL PRINTOUT\nGrievance No. PGC-2025-881\nSubmitted online regarding defective flat.",
+        ])
+        portal_2 = _make_text_pdf(os.path.join(tmp, "portal_part2.pdf"), [
+            "GRIEVANCE PORTAL PRINTOUT\nGrievance No. PGC-2025-881\nStatus update: Escalated to Nodal Officer.",
+        ])
+        postal = _make_text_pdf(os.path.join(tmp, "postal.pdf"), [
+            "SPEED POST RECEIPT\nConsignment No. RK987654321IN\nProof of service to Opposite Party.",
+        ])
+
+        report = analyze_legal_bundle([
+            {"filename": "mixed_bundle.pdf", "path": mixed_pdf},
+            {"filename": "scan_letter_1.pdf", "path": scan1},
+            {"filename": "scan_letter_copy.pdf", "path": scan2},
+            {"filename": "portal_part1.pdf", "path": portal_1},
+            {"filename": "portal_part2.pdf", "path": portal_2},
+            {"filename": "postal.pdf", "path": postal},
+        ], use_ai=False)
+
+        assert report["mode"] == "index_first"
+        assert report["items"][0]["role"] == "INDEX"
+        assert any(d["reason"] == "perceptual_image" for d in report["duplicates"])
+        assert any("Annexure A" in m.get("annexure", "") for m in report["missing_items"])
+        assert any(w["code"] == "EXTRA_DOCUMENT" for w in report["warnings"])
+
+        # Sub-test 2a: replace_index=True (clean updated court INDEX with navy underlined LINK_GOTO)
+        out_replaced = os.path.join(tmp, "out_mode_a_replaced.pdf")
+        meta1 = build_sorted_filing_pdf(
+            report["_groups"], out_replaced,
+            court_name=report["court_name"], case_title=report["case_title"],
+            missing_items=report["missing_items"], skip_duplicates=True,
+            replace_index=True, mode=report["mode"],
+        )
+        assert meta1["total_pages"] == 6  # 1 Index + 1 Complaint + 2 Portal + 1 Postal + 1 Extra Scan
+        doc1 = fitz.open(out_replaced)
+        try:
+            toc1 = doc1.get_toc()
+            links1 = _goto_targets(doc1, 0)
+            print("Mode A (numbered, replaced) TOC:", toc1)
+            print("Mode A (numbered, replaced) link targets:", sorted(links1))
+            # Strict Index-Only: Index + 3 matched rows ONLY (missing row 2 omitted, extra scan excluded, no Annexures parent!)
+            assert len(toc1) == 4
+            assert toc1[0] == [1, "Index", 1]
+            assert toc1[1][1].startswith("1. ") and toc1[1][2] == 2
+            assert toc1[2][1].startswith("3. ") and "Annexure B" in toc1[2][1] and toc1[2][2] == 3
+            assert toc1[3][1].startswith("4. ") and toc1[3][2] == 5
+            assert not any("Annexures" == t[1] for t in toc1)
+            assert not any("Scan Letter" in t[1] for t in toc1)
+            assert not any("Agreement" in t[1] for t in toc1)
+            assert links1 == {t[2] for t in toc1[1:]} == {2, 3, 5}
+            assert "MISSING" in doc1[0].get_text("text")
+        finally:
+            doc1.close()
+
+        # Sub-test 2b: replace_index=False (preserve original uploaded INDEX + search_for() invisible LINK_GOTO overlay)
+        out_orig = os.path.join(tmp, "out_mode_a_orig.pdf")
+        meta2 = build_sorted_filing_pdf(
+            report["_groups"], out_orig,
+            missing_items=report["missing_items"], skip_duplicates=True,
+            replace_index=False, mode=report["mode"],
+        )
+        doc2 = fitz.open(out_orig)
+        try:
+            toc2 = doc2.get_toc()
+            links2 = _goto_targets(doc2, 0)
+            print("Mode A (numbered, original overlay) link targets:", sorted(links2), f"({len(doc2[0].get_links())} rects)")
+            assert toc2 == toc1
+            assert links2 == {t[2] for t in toc2[1:]} == {2, 3, 5}
+            assert meta2["index_links_count"] >= 3
+        finally:
+            doc2.close()
+    print("MODE_A_NUMBERED_INDEX_STRICT_TOC_AND_LINKS_OK")
+
+
+def test_mode_a_unnumbered_index_no_invented_prefixes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        idx_pdf = _make_text_pdf(os.path.join(tmp, "index_unnumbered.pdf"), [
+            "INDEX\n"
+            "Consumer Complaint\n"
+            "Grievance Portal Record | Annexure B\n"
+            "Speed Post Receipt\n",
+        ])
+        comp_pdf = _make_text_pdf(os.path.join(tmp, "complaint.pdf"), [
+            "CONSUMER COMPLAINT\nComplaint under Section 35 of Consumer Protection Act.",
+        ])
+        portal_pdf = _make_text_pdf(os.path.join(tmp, "portal.pdf"), [
+            "GRIEVANCE PORTAL PRINTOUT\nGrievance No. PGC-2025-999\nDetails of grievance.",
+        ])
+        postal_pdf = _make_text_pdf(os.path.join(tmp, "postal.pdf"), [
+            "SPEED POST RECEIPT\nConsignment No. EE112233445IN\nProof of service.",
+        ])
+
+        report = analyze_legal_bundle([
+            {"filename": "postal.pdf", "path": postal_pdf},
+            {"filename": "index_unnumbered.pdf", "path": idx_pdf},
+            {"filename": "portal.pdf", "path": portal_pdf},
+            {"filename": "complaint.pdf", "path": comp_pdf},
+        ], use_ai=False)
+        assert report["mode"] == "index_first"
+
+        out_pdf = os.path.join(tmp, "out_unnumbered.pdf")
+        build_sorted_filing_pdf(
+            report["_groups"], out_pdf,
+            missing_items=report["missing_items"],
+            replace_index=True, mode=report["mode"],
+        )
+        doc = fitz.open(out_pdf)
+        try:
+            toc = doc.get_toc()
+            links = _goto_targets(doc, 0)
+            print("Mode A (unnumbered) TOC:", toc)
+            assert len(toc) == 4
+            assert toc[0] == [1, "Index", 1]
+            # Strictly NO invented "1.", "2.", "3." prefixes on unnumbered Index rows!
+            for _, title, _ in toc[1:]:
+                assert not re.match(r"^\d+[\.\)\s]", title), f"Invented numbering prefix found in '{title}'"
+            assert toc[1][1] == "Consumer Complaint" and toc[1][2] == 2
+            assert toc[2][1] == "Grievance Portal Record (Annexure B)" and toc[2][2] == 3
+            assert toc[3][1] == "Speed Post Receipt" and toc[3][2] == 4
+            assert links == {2, 3, 4} == {t[2] for t in toc[1:]}
+        finally:
+            doc.close()
+    print("MODE_A_UNNUMBERED_INDEX_OK")
+
+
+def test_offline_fallback_and_api_roundtrip() -> None:
+    old_key = os.environ.pop("GEMINI_API_KEY", None)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = _make_text_pdf(os.path.join(tmp, "bail_app.pdf"), [
+                "BEFORE THE HON'BLE HIGH COURT OF DELHI\nState v. Arun Kumar\nBAIL APPLICATION\nApplication under Section 482 BNSS (438 CrPC).",
+            ])
+            p2 = _make_text_pdf(os.path.join(tmp, "misc_doc.pdf"), [
+                "Random supplementary note with no legal label inside.",
+            ])
+            report = analyze_legal_bundle(
+                [{"filename": "misc_doc.pdf", "path": p2}, {"filename": "bail_app.pdf", "path": p1}],
+                use_ai=True,
+            )
+            assert report["ai_used"] is False
+            assert report["items"][0]["role"] == "MAIN_PLEADING"
+            assert report["items"][1]["role"] == "MISC_UNCLASSIFIED"
+
+            tc = TestClient(app)
+            with open(p1, "rb") as f1, open(p2, "rb") as f2:
+                ra = tc.post(
+                    "/api/legal-sort/analyze",
+                    data={"use_ai": "false"},
+                    files=[
+                        ("files", ("misc_doc.pdf", f2.read(), "application/pdf")),
+                        ("files", ("bail_app.pdf", f1.read(), "application/pdf")),
+                    ],
+                )
+            assert ra.status_code == 200, ra.text
+            adata = ra.json()
+            jid = adata["job_id"]
+            assert jid in JOBS
+            gids = [it["group_id"] for it in adata["items"]]
+            rb = tc.post(
+                "/api/legal-sort/build",
+                json={"job_id": jid, "item_order": gids, "skip_duplicates": True, "enable_pagination": True},
+            )
+            assert rb.status_code == 200
+            assert rb.headers.get("X-Zero-Retention-Deleted") == "true"
+            assert rb.content.startswith(b"%PDF-")
+            assert jid not in JOBS
+    finally:
+        if old_key is not None:
+            os.environ["GEMINI_API_KEY"] = old_key
+    print("OFFLINE_FALLBACK_AND_API_ROUNDTRIP_OK")
+
+
+if __name__ == "__main__":
+    test_mode_b_auto_index_links_and_toc_sync()
+    test_mode_a_numbered_index_strict_toc_and_links()
+    test_mode_a_unnumbered_index_no_invented_prefixes()
+    test_offline_fallback_and_api_roundtrip()
+    print("ALL_LEGAL_SORTER_TESTS_PASSED")

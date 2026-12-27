@@ -2468,3 +2468,51 @@ html, body {
   }
 }
 
+/* ---------- Smart Auto-Sort & Auto-Index ---------- */
+.ls-options-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.ls-meta-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ls-warnings {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ls-warn-item {
+  font-size: 0.82rem;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.ls-warn-item.error {
+  border-color: var(--err-border);
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.ls-warn-item.info {
+  border-color: var(--border-strong);
+  background: var(--bg-page);
+  color: var(--text-muted);
+}
+
+.ls-move-btns {
+  display: flex;
+  gap: 4px;
+}
+
