@@ -39,8 +39,23 @@
       brandSub: "Indian Court e-Filing & Document Desk",
       privacyBanner: "🔒 Zero-Retention Privacy: PDFs are processed directly in your browser. Any AI/export temp files are permanently deleted instantly.",
       tabFiling: "e-Filing Desk",
+      tabFilingKit: "📋 e-Filing Ready Kit",
       tabJudgments: "⚖️ Judgment Finder",
       tabIntern: "🎓 Intern & Student Desk",
+      ekHeading: "e-Filing Ready Kit",
+      ekDesc: "One-click copy panel aligned with eCourts e-Filing tabs, plus sanitized PDF auto-renaming and ZIP bundling. Prepare everything here, then paste directly onto the official portal.",
+      ekOpenPortal: "Open eCourts e-Filing ↗",
+      ekSafetyNote: "🔒 Never enter eCourts passwords, OTPs, or CAPTCHAs here. Party details stay in memory only (not saved to localStorage) and clear when you refresh.",
+      ekTabParties: "1. Litigant / Party Details",
+      ekTabCase: "2. Case & Act Details",
+      ekTabPrayer: "3. Cause of Action / Valuation / Prayer",
+      ekPetTitle: "Petitioner / Plaintiff",
+      ekResTitle: "Respondent / Defendant",
+      ekBundleTitle: "PDF Bundle Checklist & Auto-Rename",
+      ekBundleSub: "Add your finalized PDFs (up to 15 files, 25 MB server limit each). Auto-renames to eCourts-friendly names (01_Index.pdf, 02_Plaint_Memo.pdf, 03_Vakalatnama.pdf, 04_Affidavit.pdf, 05_Annexures.pdf) and flags files over 15 MB.",
+      ekEmptyTitle: "No PDFs added to kit yet",
+      ekEmptySub: "Select your prepared PDFs above to preview eCourts-ready filenames, check 15–20 MB upload limits, and download a ZIP bundle with 00_Filing_Checklist.txt.",
+      ekDownloadZip: "⬇ Download e-Filing ZIP",
       uploadHeading: "Prepare Court-Ready e-Filing PDF",
       uploadDesc: "Loading instant local PDF engine…",
       pricingBar: "Free Launch Beta — Zero Storage, Unlimited Trial",
@@ -130,8 +145,23 @@
       brandSub: "भारतीय न्यायालय ई-फाइलिंग एवं दस्तावेज़ डेस्क",
       privacyBanner: "🔒 ज़ीरो-रिटेंशन गोपनीयता: PDF आपके ब्राउज़र में ही प्रोसेस होती है। AI/एक्सपोर्ट की अस्थायी फाइलें तुरंत स्थायी रूप से मिट जाती हैं।",
       tabFiling: "ई-फाइलिंग डेस्क",
+      tabFilingKit: "📋 ई-फाइलिंग रेडी किट",
       tabJudgments: "⚖️ निर्णय खोजक",
       tabIntern: "🎓 इंटर्न व छात्र डेस्क",
+      ekHeading: "ई-फाइलिंग रेडी किट",
+      ekDesc: "eCourts ई-फाइलिंग टैब के अनुरूप वन-क्लिक कॉपी पैनल और PDF ऑटो-रीनेम / ZIP बंडल। यहाँ तैयारी करें और सीधे आधिकारिक पोर्टल पर पेस्ट करें।",
+      ekOpenPortal: "eCourts ई-फाइलिंग खोलें ↗",
+      ekSafetyNote: "🔒 यहाँ कभी भी eCourts पासवर्ड, OTP या CAPTCHA दर्ज न करें। पक्षकार विवरण केवल मेमोरी में रहता है (localStorage में सेव नहीं होता)।",
+      ekTabParties: "1. पक्षकार (Litigant) विवरण",
+      ekTabCase: "2. केस व धारा विवरण",
+      ekTabPrayer: "3. वाद कारण / मूल्यांकन / प्रार्थना",
+      ekPetTitle: "याचिकाकर्ता / वादी",
+      ekResTitle: "प्रत्यर्थी / प्रतिवादी",
+      ekBundleTitle: "PDF बंडल चेकलिस्ट व ऑटो-रीनेम",
+      ekBundleSub: "अपनी तैयार PDF चुनें (अधिकतम 15 फ़ाइलें, प्रति फ़ाइल 25 MB सीमा)। 01_Index.pdf, 02_Plaint_Memo.pdf, 03_Vakalatnama.pdf, 04_Affidavit.pdf, 05_Annexures.pdf नामों में स्वतः बदलता है और 15 MB से बड़ी फ़ाइलों की चेतावनी देता है।",
+      ekEmptyTitle: "किट में अभी कोई PDF नहीं है",
+      ekEmptySub: "eCourts-रेडी नाम देखने, 15–20 MB आकार सीमा जाँचने और 00_Filing_Checklist.txt सहित ZIP डाउनलोड करने के लिए ऊपर PDF चुनें।",
+      ekDownloadZip: "⬇ ई-फाइलिंग ZIP डाउनलोड करें",
       uploadHeading: "कोर्ट-रेडी ई-फाइलिंग PDF तैयार करें",
       uploadDesc: "लोकल PDF इंजन लोड हो रहा है…",
       pricingBar: "निःशुल्क लॉन्च बीटा — ज़ीरो स्टोरेज, असीमित ट्रायल",
@@ -224,6 +254,7 @@
     backendReady: false,
     ocrAvailable: false,
     inFlight: new Set(),
+    ekFiles: [],
     jdgMode: "facts",
     jdgResults: [],
     lastBrief: null,
@@ -727,16 +758,328 @@
 
   // ---------- Primary Tab Switching ----------
   function switchMainTab(tab) {
+    const isKit = tab === "kit";
     const isJdg = tab === "judgments";
     const isInt = tab === "intern";
-    const isFile = !isJdg && !isInt;
+    const isFile = !isKit && !isJdg && !isInt;
     $("tabFilingDesk").classList.toggle("active", isFile);
+    if ($("tabFilingKit")) $("tabFilingKit").classList.toggle("active", isKit);
     $("tabJudgmentFinder").classList.toggle("active", isJdg);
     $("tabInternDesk").classList.toggle("active", isInt);
     $("step1Section").classList.toggle("hidden", !isFile);
+    if ($("filingKitSection")) $("filingKitSection").classList.toggle("hidden", !isKit);
     $("judgmentsSection").classList.toggle("hidden", !isJdg);
     $("internSection").classList.toggle("hidden", !isInt);
     showNotice("");
+  }
+
+  // ---------- Phase 1: e-Filing Ready Kit ----------
+  const EK_SLOT_NAMES = {
+    index: "01_Index.pdf",
+    plaint_memo: "02_Plaint_Memo.pdf",
+    vakalatnama: "03_Vakalatnama.pdf",
+    affidavit: "04_Affidavit.pdf",
+    annexures: "05_Annexures.pdf",
+  };
+  const EK_MAX_FILES = 15;
+  const EK_WARN_MB = 15;
+  const EK_HIGH_MB = 20;
+  const EK_SERVER_MAX_MB = 25;
+
+  function ekSanitizeStem(rawName, fallback) {
+    const base = String(rawName || "").split(/[\\/]/).pop() || "";
+    const stem = base.replace(/\.[^.]+$/, "");
+    const cleaned = stem.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "").replace(/_+/g, "_").slice(0, 50);
+    return cleaned || fallback;
+  }
+
+  function ekInferSlot(name) {
+    const low = String(name || "").split(/[\\/]/).pop().toLowerCase();
+    if (/index|toc|table_of_content/.test(low)) return "index";
+    if (/vakalat/.test(low)) return "vakalatnama";
+    if (/affidavit|verif/.test(low)) return "affidavit";
+    if (/plaint|memo|petition|writ|suit|complaint|appeal|bail/.test(low)) return "plaint_memo";
+    if (/annex|exhibit|fir|dar|mlc|evidence/.test(low)) return "annexures";
+    return "custom";
+  }
+
+  function ekResolveBundleName(slot, originalName, seq, used) {
+    let key = (slot || "auto").toLowerCase();
+    if (key === "auto" || !key) key = ekInferSlot(originalName);
+    const candidate = EK_SLOT_NAMES[key] || `${String(seq).padStart(2, "0")}_${ekSanitizeStem(originalName, `Document_${seq}`)}.pdf`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+    const base = candidate.replace(/\.pdf$/i, "");
+    let n = 2;
+    while (used.has(`${base}_${n}.pdf`)) n++;
+    const unique = `${base}_${n}.pdf`;
+    used.add(unique);
+    return unique;
+  }
+
+  function copyWithFeedback(text, btn) {
+    const val = String(text || "").trim();
+    if (!val) {
+      showToast(state.lang === "hi" ? "कॉपी करने के लिए फ़ील्ड खाली है।" : "Nothing to copy — field is empty.", "info");
+      return;
+    }
+    const done = () => {
+      if (!btn) return;
+      const orig = btn.dataset.origLabel || btn.textContent;
+      btn.dataset.origLabel = orig;
+      btn.textContent = state.lang === "hi" ? "कॉपी हुआ ✓" : "Copied ✓";
+      btn.classList.add("copied");
+      setTimeout(() => {
+        btn.textContent = orig;
+        btn.classList.remove("copied");
+      }, 1500);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(val).then(done).catch(() => ekFallbackCopy(val, done));
+    } else {
+      ekFallbackCopy(val, done);
+    }
+  }
+
+  function ekFallbackCopy(text, onDone) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) {}
+    ta.remove();
+    onDone();
+  }
+
+  function switchEkSubtab(tab) {
+    document.querySelectorAll(".ek-subtab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ektab === tab);
+    });
+    const map = { parties: "ekPaneParties", case: "ekPaneCase", prayer: "ekPanePrayer" };
+    Object.entries(map).forEach(([k, id]) => {
+      const pane = $(id);
+      if (pane) pane.classList.toggle("hidden", k !== tab);
+    });
+  }
+
+  function collectEkMetadata() {
+    const g = (id) => ($(id) ? $(id).value.trim() : "");
+    return {
+      petitioner_name: g("ekPetName"),
+      petitioner_age: g("ekPetAge"),
+      petitioner_relation: g("ekPetRel"),
+      petitioner_address: g("ekPetAddr"),
+      petitioner_mobile: g("ekPetMobile"),
+      petitioner_email: g("ekPetEmail"),
+      respondent_name: g("ekResName"),
+      respondent_age: g("ekResAge"),
+      respondent_relation: g("ekResRel"),
+      respondent_address: g("ekResAddr"),
+      respondent_mobile: g("ekResMobile"),
+      respondent_email: g("ekResEmail"),
+      case_type: g("ekCaseType"),
+      state_district: g("ekStateDist"),
+      court_complex: g("ekCourtComplex"),
+      act_sections: g("ekActSections"),
+      police_station_fir: g("ekPoliceFir"),
+      cause_of_action: g("ekCause"),
+      valuation: g("ekValuation"),
+      prayer: g("ekPrayer"),
+    };
+  }
+
+  function buildEkPartyBlock() {
+    const m = collectEkMetadata();
+    const lines = [];
+    if (m.petitioner_name || m.petitioner_address || m.petitioner_mobile) {
+      lines.push("PETITIONER / PLAINTIFF:");
+      if (m.petitioner_name) lines.push(`Name: ${m.petitioner_name}`);
+      if (m.petitioner_age) lines.push(`Age: ${m.petitioner_age}`);
+      if (m.petitioner_relation) lines.push(`Relation: ${m.petitioner_relation}`);
+      if (m.petitioner_address) lines.push(`Address: ${m.petitioner_address}`);
+      if (m.petitioner_mobile) lines.push(`Mobile: ${m.petitioner_mobile}`);
+      if (m.petitioner_email) lines.push(`Email: ${m.petitioner_email}`);
+    }
+    if (m.respondent_name || m.respondent_address || m.respondent_mobile) {
+      if (lines.length) lines.push("");
+      lines.push("RESPONDENT / DEFENDANT:");
+      if (m.respondent_name) lines.push(`Name: ${m.respondent_name}`);
+      if (m.respondent_age) lines.push(`Age: ${m.respondent_age}`);
+      if (m.respondent_relation) lines.push(`Relation: ${m.respondent_relation}`);
+      if (m.respondent_address) lines.push(`Address: ${m.respondent_address}`);
+      if (m.respondent_mobile) lines.push(`Mobile: ${m.respondent_mobile}`);
+      if (m.respondent_email) lines.push(`Email: ${m.respondent_email}`);
+    }
+    return lines.join("\n");
+  }
+
+  function buildEkSummaryBlock() {
+    const m = collectEkMetadata();
+    const lines = [];
+    if (m.case_type) lines.push(`Case Type: ${m.case_type}`);
+    if (m.court_complex || m.state_district) lines.push(`Court: ${[m.court_complex, m.state_district].filter(Boolean).join(", ")}`);
+    if (m.act_sections) lines.push(`Acts & Sections: ${m.act_sections}`);
+    if (m.police_station_fir) lines.push(`PS / FIR: ${m.police_station_fir}`);
+    if (m.cause_of_action) lines.push(`\nCause of Action:\n${m.cause_of_action}`);
+    if (m.valuation) lines.push(`\nValuation / Court Fee: ${m.valuation}`);
+    if (m.prayer) lines.push(`\nPrayer / Relief Sought:\n${m.prayer}`);
+    return lines.join("\n").trim();
+  }
+
+  function handleEkFiles(fileListObj) {
+    const incoming = Array.from(fileListObj || []);
+    if (!incoming.length) return;
+    const notice = $("ekBundleNotice");
+    const errs = [];
+    for (const f of incoming) {
+      if (state.ekFiles.length >= EK_MAX_FILES) {
+        errs.push(`Maximum ${EK_MAX_FILES} PDFs per bundle.`);
+        break;
+      }
+      const err = validateInternFile(f, [".pdf"], EK_SERVER_MAX_MB, EK_SERVER_MAX_MB);
+      if (err) {
+        errs.push(`${f.name}: ${err}`);
+        continue;
+      }
+      if (state.ekFiles.some((x) => x.file.name === f.name && x.file.size === f.size && x.file.lastModified === f.lastModified)) {
+        continue;
+      }
+      state.ekFiles.push({ file: f, slot: "auto" });
+    }
+    renderEkChecklist();
+    if (errs.length && notice) {
+      notice.textContent = errs.join(" ");
+      notice.classList.remove("hidden");
+      showToast(errs[0], "error");
+    } else if (notice) {
+      notice.classList.add("hidden");
+    }
+  }
+
+  function renderEkChecklist() {
+    const emptyEl = $("ekChecklistEmpty");
+    const wrapEl = $("ekChecklistWrap");
+    const bodyEl = $("ekChecklistBody");
+    const dlBtn = $("btnDownloadEfilingZip");
+    if (!emptyEl || !wrapEl || !bodyEl || !dlBtn) return;
+
+    if (!state.ekFiles.length) {
+      emptyEl.classList.remove("hidden");
+      wrapEl.classList.add("hidden");
+      bodyEl.innerHTML = "";
+      dlBtn.disabled = true;
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+    wrapEl.classList.remove("hidden");
+    dlBtn.disabled = false;
+
+    const used = new Set(["00_Filing_Checklist.txt"]);
+    const slotOptions = [
+      ["auto", "Auto-Detect"],
+      ["index", "01_Index.pdf"],
+      ["plaint_memo", "02_Plaint_Memo.pdf"],
+      ["vakalatnama", "03_Vakalatnama.pdf"],
+      ["affidavit", "04_Affidavit.pdf"],
+      ["annexures", "05_Annexures.pdf"],
+    ];
+
+    bodyEl.innerHTML = state.ekFiles
+      .map((entry, idx) => {
+        const bundleName = ekResolveBundleName(entry.slot, entry.file.name, idx + 1, used);
+        const mb = entry.file.size / (1024 * 1024);
+        const mbLabel = mb < 0.1 ? `${Math.max(1, Math.round(entry.file.size / 1024))} KB` : `${mb.toFixed(2)} MB`;
+        let badgeCls = "ok";
+        let badgeTxt = `${mbLabel} · OK`;
+        if (mb > EK_HIGH_MB) {
+          badgeCls = "high";
+          badgeTxt = `${mbLabel} · >20 MB Compress`;
+        } else if (mb > EK_WARN_MB) {
+          badgeCls = "warn";
+          badgeTxt = `${mbLabel} · >15 MB Check limit`;
+        }
+        const opts = slotOptions
+          .map(([val, lbl]) => `<option value="${val}"${entry.slot === val ? " selected" : ""}>${lbl}</option>`)
+          .join("");
+        return `
+          <tr>
+            <td>${escapeHtml(entry.file.name)}</td>
+            <td><select class="select-input select-sm ek-slot-sel" data-idx="${idx}">${opts}</select></td>
+            <td><code>${escapeHtml(bundleName)}</code></td>
+            <td><span class="ek-size-badge ${badgeCls}">${escapeHtml(badgeTxt)}</span></td>
+            <td><button type="button" class="btn btn-ghost btn-xs ek-rm-file" data-idx="${idx}" aria-label="Remove file">✕</button></td>
+          </tr>`;
+      })
+      .join("");
+
+    bodyEl.querySelectorAll(".ek-slot-sel").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const i = Number(sel.dataset.idx);
+        if (state.ekFiles[i]) {
+          state.ekFiles[i].slot = sel.value;
+          renderEkChecklist();
+        }
+      });
+    });
+    bodyEl.querySelectorAll(".ek-rm-file").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.ekFiles.splice(Number(btn.dataset.idx), 1);
+        renderEkChecklist();
+      });
+    });
+  }
+
+  async function downloadEfilingZip() {
+    if (!state.ekFiles.length || state.inFlight.has("ekZip")) return;
+    const btn = $("btnDownloadEfilingZip");
+    const notice = $("ekBundleNotice");
+    state.inFlight.add("ekZip");
+    setBtnBusy(btn, true, state.lang === "hi" ? "ZIP तैयार हो रहा है…" : "Building ZIP…");
+    if (notice) notice.classList.add("hidden");
+
+    try {
+      const form = new FormData();
+      form.append("metadata_json", JSON.stringify(collectEkMetadata()));
+      form.append("slots_json", JSON.stringify(state.ekFiles.map((x) => x.slot)));
+      state.ekFiles.forEach((x) => form.append("files", x.file));
+
+      const res = await apiFetch(`${API_BASE}/api/efiling-kit/bundle`, { method: "POST", body: form }, API_TIMEOUT_MS);
+      if (!res.ok) {
+        let detail = "Failed to create e-Filing ZIP bundle.";
+        try {
+          const j = await res.json();
+          if (j && j.detail) detail = j.detail;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+      const oversized = Number(res.headers.get("X-Oversized-Count") || "0");
+      const count = Number(res.headers.get("X-Bundle-File-Count") || state.ekFiles.length);
+      const blob = await res.blob();
+      triggerDownload(blob, "eFiling_Ready_Kit.zip");
+
+      const msg =
+        oversized > 0
+          ? `Downloaded eFiling_Ready_Kit.zip (${count} PDFs + checklist). ${oversized} file(s) exceed 15 MB — check 00_Filing_Checklist.txt before uploading to eCourts. Temp copy deleted instantly.`
+          : `Downloaded eFiling_Ready_Kit.zip (${count} PDFs + 00_Filing_Checklist.txt). Temporary server copy permanently deleted.`;
+      if (notice) {
+        notice.textContent = msg;
+        notice.classList.remove("hidden");
+      }
+      showToast(oversized > 0 ? `ZIP ready — ${oversized} oversized PDF(s) flagged.` : "e-Filing ZIP ready & temp files deleted.", "info");
+    } catch (err) {
+      if (notice) showInlineNoticeWithRetry(notice, err.message || "Could not prepare ZIP bundle.", () => downloadEfilingZip());
+      else showNotice(err.message || "Could not prepare ZIP bundle.", "error", () => downloadEfilingZip());
+    } finally {
+      state.inFlight.delete("ekZip");
+      setBtnBusy(btn, false, "", t("ekDownloadZip"));
+      btn.disabled = !state.ekFiles.length;
+    }
   }
 
   // ---------- Judgment Finder ----------
@@ -1489,8 +1832,58 @@
 
     // Primary desk tabs
     $("tabFilingDesk").addEventListener("click", () => switchMainTab("filing"));
+    if ($("tabFilingKit")) $("tabFilingKit").addEventListener("click", () => switchMainTab("kit"));
     $("tabJudgmentFinder").addEventListener("click", () => switchMainTab("judgments"));
     $("tabInternDesk").addEventListener("click", () => switchMainTab("intern"));
+    window.addEventListener("emunshi:openkit", () => {
+      switchMainTab("kit");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+
+    // Phase 1: e-Filing Ready Kit wiring
+    document.querySelectorAll(".ek-subtab-btn").forEach((b) => {
+      b.addEventListener("click", () => switchEkSubtab(b.dataset.ektab));
+    });
+    document.querySelectorAll(".ek-copy-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = $(btn.dataset.copyTarget);
+        copyWithFeedback(target ? target.value : "", btn);
+      });
+    });
+    document.querySelectorAll(".ek-dual-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const box = $("ekActSections");
+        if (!box) return;
+        const tag = chip.dataset.tag || "";
+        const cur = box.value.trim();
+        if (!cur.includes(tag)) {
+          box.value = cur ? `${cur}, ${tag}` : tag;
+        }
+        box.focus();
+      });
+    });
+    if ($("btnCopyPartyBlock")) {
+      $("btnCopyPartyBlock").addEventListener("click", (e) => copyWithFeedback(buildEkPartyBlock(), e.currentTarget));
+    }
+    if ($("btnCopySummaryBlock")) {
+      $("btnCopySummaryBlock").addEventListener("click", (e) => copyWithFeedback(buildEkSummaryBlock(), e.currentTarget));
+    }
+    if ($("ekPdfInput")) {
+      $("ekPdfInput").addEventListener("change", (e) => {
+        handleEkFiles(e.target.files);
+        e.target.value = "";
+      });
+    }
+    if ($("btnDownloadEfilingZip")) {
+      $("btnDownloadEfilingZip").addEventListener("click", downloadEfilingZip);
+    }
+    if ($("btnClearEkFiles")) {
+      $("btnClearEkFiles").addEventListener("click", () => {
+        state.ekFiles = [];
+        renderEkChecklist();
+        if ($("ekBundleNotice")) $("ekBundleNotice").classList.add("hidden");
+      });
+    }
 
     // Language toggle
     document.querySelectorAll(".lang-btn").forEach((btn) => {

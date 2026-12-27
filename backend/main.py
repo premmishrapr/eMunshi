@@ -10,10 +10,12 @@ import base64
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -103,6 +105,8 @@ app.add_middleware(
         "X-File-Size-MB",
         "Retry-After",
         "X-Request-ID",
+        "X-Oversized-Count",
+        "X-Bundle-File-Count",
     ],
 )
 
@@ -1093,6 +1097,239 @@ def api_smart_bookmarks(req: SmartBookmarksRequest) -> Dict[str, Any]:
             raise HTTPException(status_code=413, detail=f"Thumbnail for page {p.pageNumber} exceeds size limit.")
     payload_pages = [{"pageNumber": p.pageNumber, "imageBase64": p.imageBase64} for p in req.pages]
     return detect_smart_bookmarks_from_images(payload_pages, last_label=req.lastLabel)
+
+
+# -------------------- Phase 1: e-Filing Ready Kit Bundle (Zero-Retention) --------------------
+
+EFILING_MAX_FILES = 15
+EFILING_WARN_MB = 15.0
+EFILING_HIGH_MB = 20.0
+EFILING_SLOT_FILENAMES: Dict[str, str] = {
+    "index": "01_Index.pdf",
+    "plaint_memo": "02_Plaint_Memo.pdf",
+    "vakalatnama": "03_Vakalatnama.pdf",
+    "affidavit": "04_Affidavit.pdf",
+    "annexures": "05_Annexures.pdf",
+}
+_SAFE_META_KEYS: Dict[str, str] = {
+    "petitioner_name": "Petitioner / Plaintiff Name",
+    "petitioner_age": "Petitioner / Plaintiff Age",
+    "petitioner_relation": "Petitioner / Plaintiff Relation",
+    "petitioner_address": "Petitioner / Plaintiff Address",
+    "petitioner_mobile": "Petitioner / Plaintiff Mobile",
+    "petitioner_email": "Petitioner / Plaintiff Email",
+    "respondent_name": "Respondent / Defendant Name",
+    "respondent_age": "Respondent / Defendant Age",
+    "respondent_relation": "Respondent / Defendant Relation",
+    "respondent_address": "Respondent / Defendant Address",
+    "respondent_mobile": "Respondent / Defendant Mobile",
+    "respondent_email": "Respondent / Defendant Email",
+    "case_type": "Case Type",
+    "state_district": "State / District",
+    "court_complex": "Court Complex",
+    "act_sections": "Act & Sections",
+    "police_station_fir": "Police Station / FIR No.",
+    "cause_of_action": "Cause of Action",
+    "valuation": "Valuation / Claim / Court Fee",
+    "prayer": "Prayer / Relief Sought",
+}
+
+
+def _sanitize_pdf_stem(raw_name: str, fallback: str = "Document") -> str:
+    """Strictly sanitize user-provided filename stem against path traversal & special chars."""
+    base = os.path.basename((raw_name or "").replace("\\", "/"))
+    stem = Path(base).stem
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("._-")
+    cleaned = re.sub(r"_+", "_", cleaned)[:50]
+    return cleaned or fallback
+
+
+def _infer_efiling_slot(original_name: str) -> str:
+    low = os.path.basename((original_name or "").replace("\\", "/")).lower()
+    if any(k in low for k in ("index", "toc", "table_of_content")):
+        return "index"
+    if any(k in low for k in ("vakalat",)):
+        return "vakalatnama"
+    if any(k in low for k in ("affidavit", "verif")):
+        return "affidavit"
+    if any(k in low for k in ("plaint", "memo", "petition", "writ", "suit", "complaint", "appeal", "bail")):
+        return "plaint_memo"
+    if any(k in low for k in ("annex", "exhibit", "fir", "dar", "mlc", "evidence")):
+        return "annexures"
+    return "custom"
+
+
+def _resolve_efiling_filename(slot: str, original_name: str, seq: int, used: set[str]) -> str:
+    slot_key = (slot or "auto").strip().lower()
+    if slot_key in ("", "auto"):
+        slot_key = _infer_efiling_slot(original_name)
+
+    if slot_key in EFILING_SLOT_FILENAMES:
+        candidate = EFILING_SLOT_FILENAMES[slot_key]
+    else:
+        stem = _sanitize_pdf_stem(original_name, fallback=f"Document_{seq}")
+        candidate = f"{seq:02d}_{stem}.pdf"
+
+    if candidate not in used:
+        used.add(candidate)
+        return candidate
+
+    stem = Path(candidate).stem
+    n = 2
+    while True:
+        alt = f"{stem}_{n}.pdf"
+        if alt not in used:
+            used.add(alt)
+            return alt
+        n += 1
+
+
+def _clean_meta_value(value: Any, max_len: int = 1500) -> str:
+    txt = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return txt[:max_len]
+
+
+def _build_filing_checklist_text(meta: Dict[str, str], entries: List[Dict[str, Any]], oversized_count: int) -> str:
+    lines: List[str] = [
+        "============================================================",
+        "eCourts e-Filing Ready Kit — Preparation Checklist",
+        "Official Portal: https://efiling.ecourts.gov.in/",
+        "============================================================",
+        "",
+        "PRIVACY NOTE: Never share eCourts passwords, OTPs, or CAPTCHAs.",
+        "Always verify every document, citation, and fee on the portal",
+        "before final submission.",
+        "",
+        "--- 1. DOCUMENT BUNDLE ---",
+    ]
+    for idx, ent in enumerate(entries, start=1):
+        lines.append(
+            f"{idx:02d}. {ent['bundle_name']}  ({ent['size_mb']:.2f} MB)  — {ent['status_note']}"
+        )
+    if oversized_count:
+        lines.append("")
+        lines.append(
+            f"WARNING: {oversized_count} file(s) exceed the recommended {EFILING_WARN_MB:.0f} MB threshold. "
+            "Compress or split into volumes before uploading to eCourts."
+        )
+
+    lines.extend(["", "--- 2. LITIGANT / PARTY DETAILS ---"])
+    for key in (
+        "petitioner_name", "petitioner_age", "petitioner_relation",
+        "petitioner_address", "petitioner_mobile", "petitioner_email",
+        "respondent_name", "respondent_age", "respondent_relation",
+        "respondent_address", "respondent_mobile", "respondent_email",
+    ):
+        val = meta.get(key, "")
+        if val:
+            lines.append(f"{_SAFE_META_KEYS[key]}: {val}")
+
+    lines.extend(["", "--- 3. CASE & ACT DETAILS ---"])
+    for key in ("case_type", "state_district", "court_complex", "act_sections", "police_station_fir"):
+        val = meta.get(key, "")
+        if val:
+            lines.append(f"{_SAFE_META_KEYS[key]}: {val}")
+
+    lines.extend(["", "--- 4. CAUSE OF ACTION / VALUATION / PRAYER ---"])
+    for key in ("cause_of_action", "valuation", "prayer"):
+        val = meta.get(key, "")
+        if val:
+            lines.append(f"{_SAFE_META_KEYS[key]}:\n{val}\n")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+@app.post("/api/efiling-kit/bundle", dependencies=[Depends(rate_limit_export)])
+async def api_efiling_kit_bundle(
+    background_tasks: BackgroundTasks,
+    files: List[UploadFile] = File(...),
+    metadata_json: str = Form("{}"),
+    slots_json: str = Form("[]"),
+):
+    """
+    Validate & auto-rename PDFs into eCourts-friendly filenames, check file sizes
+    against typical 15-20 MB eCourts limits, and return a zero-retention ZIP bundle
+    with 00_Filing_Checklist.txt. Never accepts passwords, OTPs, or CAPTCHAs.
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one PDF file.")
+    if len(files) > EFILING_MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"Maximum {EFILING_MAX_FILES} PDF files per bundle.")
+
+    try:
+        raw_meta = json.loads(metadata_json or "{}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid metadata_json payload.")
+    if not isinstance(raw_meta, dict):
+        raise HTTPException(status_code=400, detail="metadata_json must be a JSON object.")
+    # Allowlist safe case fields only (strictly ignores/drops any unexpected keys)
+    safe_meta: Dict[str, str] = {
+        k: _clean_meta_value(raw_meta[k])
+        for k in _SAFE_META_KEYS
+        if k in raw_meta and raw_meta[k] is not None
+    }
+
+    try:
+        raw_slots = json.loads(slots_json or "[]")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid slots_json payload.")
+    if not isinstance(raw_slots, list):
+        raise HTTPException(status_code=400, detail="slots_json must be a JSON array.")
+
+    export_dir = tempfile.mkdtemp(prefix="emunshi_ekit_")
+    try:
+        used_names: set[str] = {"00_Filing_Checklist.txt"}
+        entries: List[Dict[str, Any]] = []
+        oversized_count = 0
+        zip_path = os.path.join(export_dir, "eFiling_Ready_Kit.zip")
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for idx, upload in enumerate(files):
+                safe_orig = os.path.basename((upload.filename or f"document_{idx + 1}.pdf").replace("\\", "/"))
+                content = await _read_upload_limited(upload)
+                _validate_upload(safe_orig, upload.content_type, content, {".pdf"})
+
+                slot = str(raw_slots[idx]) if idx < len(raw_slots) else "auto"
+                bundle_name = _resolve_efiling_filename(slot, safe_orig, idx + 1, used_names)
+                size_mb = len(content) / (1024 * 1024)
+
+                if size_mb > EFILING_HIGH_MB:
+                    status_note = f"WARNING: Exceeds {EFILING_HIGH_MB:.0f} MB — compress/split before upload"
+                    oversized_count += 1
+                elif size_mb > EFILING_WARN_MB:
+                    status_note = f"CAUTION: Above {EFILING_WARN_MB:.0f} MB — verify court MB limit"
+                    oversized_count += 1
+                else:
+                    status_note = "OK (under 15 MB limit)"
+
+                zf.writestr(bundle_name, content)
+                entries.append({
+                    "bundle_name": bundle_name,
+                    "size_mb": size_mb,
+                    "status_note": status_note,
+                })
+
+            checklist_txt = _build_filing_checklist_text(safe_meta, entries, oversized_count)
+            zf.writestr("00_Filing_Checklist.txt", checklist_txt.encode("utf-8"))
+
+        background_tasks.add_task(safe_rmtree, export_dir)
+        return FileResponse(
+            zip_path,
+            media_type="application/zip",
+            filename="eFiling_Ready_Kit.zip",
+            background=background_tasks,
+            headers={
+                "X-Zero-Retention-Deleted": "true",
+                "X-Oversized-Count": str(oversized_count),
+                "X-Bundle-File-Count": str(len(entries)),
+            },
+        )
+    except HTTPException:
+        safe_rmtree(export_dir)
+        raise
+    except Exception:
+        safe_rmtree(export_dir)
+        raise HTTPException(status_code=500, detail="Failed to prepare e-Filing Ready Kit ZIP bundle.")
 
 
 # -------------------- Static Frontend Hosting --------------------

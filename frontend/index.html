@@ -50,7 +50,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600&family=Merriweather:wght@700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=8" />
+  <link rel="stylesheet" href="styles.css?v=9" />
 </head>
 <body>
   <!-- Top Header -->
@@ -88,6 +88,7 @@
   <nav class="main-tabs-wrap" aria-label="Workspace mode">
     <div class="container main-tabs">
       <button type="button" class="main-tab active" id="tabFilingDesk" data-tab="filing" data-i18n="tabFiling">e-Filing Desk</button>
+      <button type="button" class="main-tab" id="tabFilingKit" data-tab="kit" data-i18n="tabFilingKit">📋 e-Filing Ready Kit</button>
       <button type="button" class="main-tab" id="tabJudgmentFinder" data-tab="judgments" data-i18n="tabJudgments">⚖️ Judgment Finder</button>
       <button type="button" class="main-tab" id="tabInternDesk" data-tab="intern" data-i18n="tabIntern">🎓 Intern &amp; Student Desk</button>
     </div>
@@ -107,6 +108,216 @@
         <div class="skeleton skel-line lg w-60"></div>
         <div class="skeleton skel-line w-85"></div>
         <div class="skeleton skel-line w-40"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 1B: E-FILING READY KIT (PHASE 1) ==================== -->
+    <section id="filingKitSection" class="panel hidden">
+      <div class="panel-header ek-header-row">
+        <div>
+          <h1 class="page-title" data-i18n="ekHeading">e-Filing Ready Kit</h1>
+          <p class="page-desc" data-i18n="ekDesc">
+            One-click copy panel aligned with eCourts e-Filing tabs, plus sanitized PDF auto-renaming and ZIP bundling. Prepare everything here, then paste directly onto the official portal.
+          </p>
+        </div>
+        <a
+          href="https://efiling.ecourts.gov.in/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-primary ek-portal-btn"
+          id="btnOpenEcourts"
+          data-i18n="ekOpenPortal"
+        >Open eCourts e-Filing ↗</a>
+      </div>
+
+      <div class="ek-safety-note" role="note" data-i18n="ekSafetyNote">
+        🔒 Never enter eCourts passwords, OTPs, or CAPTCHAs here. Party details stay in memory only (not saved to localStorage) and clear when you refresh.
+      </div>
+
+      <!-- Step-by-Step Copy Panel Sub-tabs -->
+      <div class="subtab-bar" role="tablist" aria-label="eCourts e-Filing steps">
+        <button type="button" class="subtab-btn ek-subtab-btn active" data-ektab="parties" data-i18n="ekTabParties">1. Litigant / Party Details</button>
+        <button type="button" class="subtab-btn ek-subtab-btn" data-ektab="case" data-i18n="ekTabCase">2. Case &amp; Act Details</button>
+        <button type="button" class="subtab-btn ek-subtab-btn" data-ektab="prayer" data-i18n="ekTabPrayer">3. Cause of Action / Valuation / Prayer</button>
+      </div>
+
+      <!-- Step 1: Litigant / Party Details -->
+      <div id="ekPaneParties" class="ek-pane">
+        <div class="ek-party-grid">
+          <div class="ek-party-card">
+            <h3 class="ek-card-title" data-i18n="ekPetTitle">Petitioner / Plaintiff</h3>
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekPetName">Name</label><input id="ekPetName" class="text-input" type="text" placeholder="Full legal name" /></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPetName">Copy</button>
+            </div>
+            <div class="ek-field-split">
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekPetAge">Age</label><input id="ekPetAge" class="text-input" type="text" placeholder="e.g., 38" /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPetAge">Copy</button>
+              </div>
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekPetRel">Relation (S/o, D/o, W/o)</label><input id="ekPetRel" class="text-input" type="text" placeholder="S/o Shri ..." /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPetRel">Copy</button>
+              </div>
+            </div>
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekPetAddr">Address</label><textarea id="ekPetAddr" class="textarea-input" rows="2" placeholder="Complete postal address with PIN"></textarea></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPetAddr">Copy</button>
+            </div>
+            <div class="ek-field-split">
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekPetMobile">Mobile</label><input id="ekPetMobile" class="text-input" type="tel" placeholder="10-digit mobile" /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPetMobile">Copy</button>
+              </div>
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekPetEmail">Email</label><input id="ekPetEmail" class="text-input" type="email" placeholder="party@example.com" /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPetEmail">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ek-party-card">
+            <h3 class="ek-card-title" data-i18n="ekResTitle">Respondent / Defendant</h3>
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekResName">Name</label><input id="ekResName" class="text-input" type="text" placeholder="Full legal name / State / Authority" /></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekResName">Copy</button>
+            </div>
+            <div class="ek-field-split">
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekResAge">Age</label><input id="ekResAge" class="text-input" type="text" placeholder="e.g., 42 / N/A" /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekResAge">Copy</button>
+              </div>
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekResRel">Relation (S/o, D/o, W/o)</label><input id="ekResRel" class="text-input" type="text" placeholder="S/o Shri ..." /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekResRel">Copy</button>
+              </div>
+            </div>
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekResAddr">Address</label><textarea id="ekResAddr" class="textarea-input" rows="2" placeholder="Complete postal address with PIN"></textarea></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekResAddr">Copy</button>
+            </div>
+            <div class="ek-field-split">
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekResMobile">Mobile</label><input id="ekResMobile" class="text-input" type="tel" placeholder="Optional" /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekResMobile">Copy</button>
+              </div>
+              <div class="ek-field-row">
+                <div class="ek-field-main"><label for="ekResEmail">Email</label><input id="ekResEmail" class="text-input" type="email" placeholder="Optional" /></div>
+                <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekResEmail">Copy</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnCopyPartyBlock">Copy Full Party Block</button>
+        </div>
+      </div>
+
+      <!-- Step 2: Case & Act Details -->
+      <div id="ekPaneCase" class="ek-pane hidden">
+        <div class="ek-party-card">
+          <div class="ek-field-split">
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekCaseType">Case Type</label><input id="ekCaseType" class="text-input" type="text" placeholder="e.g., Civil Suit, Bail App., Complaint u/s 138 NI Act" /></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekCaseType">Copy</button>
+            </div>
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekStateDist">State / District</label><input id="ekStateDist" class="text-input" type="text" placeholder="e.g., Delhi / South-East" /></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekStateDist">Copy</button>
+            </div>
+          </div>
+          <div class="ek-field-split">
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekCourtComplex">Court Complex</label><input id="ekCourtComplex" class="text-input" type="text" placeholder="e.g., Saket District Court Complex" /></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekCourtComplex">Copy</button>
+            </div>
+            <div class="ek-field-row">
+              <div class="ek-field-main"><label for="ekPoliceFir">Police Station / FIR No. &amp; Year (if criminal)</label><input id="ekPoliceFir" class="text-input" type="text" placeholder="e.g., PS Saket · FIR No. 123/2026" /></div>
+              <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPoliceFir">Copy</button>
+            </div>
+          </div>
+          <div class="ek-field-row">
+            <div class="ek-field-main"><label for="ekActSections">Act &amp; Sections (dual BNS/IPC or BNSS/CrPC)</label><textarea id="ekActSections" class="textarea-input" rows="2" placeholder="e.g., Section 318(4) BNS (420 IPC), Section 482 BNSS (438 CrPC)"></textarea></div>
+            <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekActSections">Copy</button>
+          </div>
+          <div class="jdg-examples" id="ekDualChips">
+            <span class="field-hint">Quick dual tags:</span>
+            <button type="button" class="chip-btn ek-dual-chip" data-tag="318(4) BNS / 420 IPC">318(4) BNS / 420 IPC</button>
+            <button type="button" class="chip-btn ek-dual-chip" data-tag="85 &amp; 86 BNS / 498A IPC">85 &amp; 86 BNS / 498A IPC</button>
+            <button type="button" class="chip-btn ek-dual-chip" data-tag="482 BNSS / 438 CrPC">482 BNSS / 438 CrPC</button>
+            <button type="button" class="chip-btn ek-dual-chip" data-tag="528 BNSS / 482 CrPC">528 BNSS / 482 CrPC</button>
+            <button type="button" class="chip-btn ek-dual-chip" data-tag="173 BNSS / 154 CrPC">173 BNSS / 154 CrPC</button>
+            <button type="button" class="chip-btn ek-dual-chip" data-tag="63 BSA / 65B IEA">63 BSA / 65B IEA</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 3: Cause of Action / Valuation / Prayer -->
+      <div id="ekPanePrayer" class="ek-pane hidden">
+        <div class="ek-party-card">
+          <div class="ek-field-row">
+            <div class="ek-field-main"><label for="ekCause">Cause of Action (date &amp; brief plain-text summary)</label><textarea id="ekCause" class="textarea-input" rows="3" placeholder="Cause of action arose on ... and continues..."></textarea></div>
+            <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekCause">Copy</button>
+          </div>
+          <div class="ek-field-row">
+            <div class="ek-field-main"><label for="ekValuation">Suit Valuation / Claim Amount (₹) &amp; Court Fee</label><input id="ekValuation" class="text-input" type="text" placeholder="e.g., Valued at ₹5,00,000 · Court fee ₹7,248" /></div>
+            <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekValuation">Copy</button>
+          </div>
+          <div class="ek-field-row">
+            <div class="ek-field-main"><label for="ekPrayer">Prayer / Relief Sought (plain text for pasting)</label><textarea id="ekPrayer" class="textarea-input" rows="4" placeholder="It is therefore respectfully prayed that this Hon'ble Court may kindly..."></textarea></div>
+            <button type="button" class="btn btn-secondary btn-sm ek-copy-btn" data-copy-target="ekPrayer">Copy</button>
+          </div>
+          <div class="inline-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCopySummaryBlock">Copy Plain-Text Summary</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <!-- PDF Bundle Checklist & Download -->
+      <div class="ek-bundle-card">
+        <div class="ek-bundle-head">
+          <div>
+            <h2 class="section-title" data-i18n="ekBundleTitle">PDF Bundle Checklist &amp; Auto-Rename</h2>
+            <p class="field-hint" data-i18n="ekBundleSub">
+              Add your finalized PDFs (up to 15 files, 25 MB server limit each). Auto-renames to eCourts-friendly names (01_Index.pdf, 02_Plaint_Memo.pdf, 03_Vakalatnama.pdf, 04_Affidavit.pdf, 05_Annexures.pdf) and flags files over 15 MB.
+            </p>
+          </div>
+          <input type="file" id="ekPdfInput" class="file-input-sm" accept=".pdf,application/pdf" multiple />
+        </div>
+
+        <div id="ekChecklistEmpty" class="empty-state">
+          <div class="empty-title" data-i18n="ekEmptyTitle">No PDFs added to kit yet</div>
+          <div class="empty-sub" data-i18n="ekEmptySub">Select your prepared PDFs above to preview eCourts-ready filenames, check 15–20 MB upload limits, and download a ZIP bundle with 00_Filing_Checklist.txt.</div>
+        </div>
+
+        <div id="ekChecklistWrap" class="table-wrap hidden">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>Original File</th>
+                <th style="width:180px;">Document Slot</th>
+                <th>eCourts-Ready Name</th>
+                <th style="width:170px;">Size Check</th>
+                <th style="width:44px;"></th>
+              </tr>
+            </thead>
+            <tbody id="ekChecklistBody"></tbody>
+          </table>
+        </div>
+
+        <div id="ekBundleNotice" class="inline-notice hidden"></div>
+
+        <div class="inline-actions">
+          <button type="button" class="btn btn-primary" id="btnDownloadEfilingZip" disabled data-i18n="ekDownloadZip">⬇ Download e-Filing ZIP</button>
+          <a href="https://efiling.ecourts.gov.in/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="ekOpenPortal">Open eCourts e-Filing ↗</a>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnClearEkFiles">Clear PDFs</button>
+        </div>
+      </div>
+
+      <div class="pricing-bar">
+        <span data-i18n="pricingBar">Free Launch Beta — Zero Storage, Unlimited Trial</span>
       </div>
     </section>
 
@@ -419,9 +630,9 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
-  <script src="app.js?v=11"></script>
+  <script src="app.js?v=12"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-  <script src="instant-desk.js?v=8" defer></script>
+  <script src="instant-desk.js?v=9" defer></script>
 </body>
 </html>

@@ -614,6 +614,7 @@
           <div class="em-primary-actions">
             <button id="emPreviewBtn" class="btn btn-secondary btn-lg" type="button" disabled>${escHtml(L("previewBtn"))}</button>
             <button id="emDownloadBtn" class="btn btn-primary btn-lg" type="button" disabled>${escHtml(L("downloadBtn"))}</button>
+            <button id="emOpenKitBtn" class="btn btn-secondary btn-lg" type="button">${window.eMunshiLang === "hi" ? "📋 ई-फाइलिंग रेडी किट →" : "📋 e-Filing Ready Kit →"}</button>
           </div>
 
           <div id="emBookmarksWrap" class="em-section em-bm-panel hidden">
@@ -640,7 +641,10 @@
                 <h2 class="section-title"><span id="emPreviewTitle">${escHtml(L("previewTitle"))}</span> (<span id="emTotalPages">0</span>)</h2>
                 <p class="field-hint" id="emPreviewSub">${escHtml(L("previewSub"))}</p>
               </div>
-              <button id="emDownloadBtn2" class="btn btn-primary" type="button">${escHtml(L("downloadBtn2"))}</button>
+              <div class="inline-actions" style="margin:0;">
+                <button id="emOpenKitBtn2" class="btn btn-secondary" type="button">${window.eMunshiLang === "hi" ? "📋 रेडी किट →" : "📋 Ready Kit →"}</button>
+                <button id="emDownloadBtn2" class="btn btn-primary" type="button">${escHtml(L("downloadBtn2"))}</button>
+              </div>
             </div>
             <div id="emPageEmpty" class="empty-state hidden">
               <div class="empty-title" id="emEmptyPagesTitle">${escHtml(L("emptyPagesTitle"))}</div>
@@ -1999,6 +2003,9 @@
 
     $("emDownloadBtn").addEventListener("click", exportFinalPdf);
     $("emDownloadBtn2").addEventListener("click", exportFinalPdf);
+    const openKit = () => window.dispatchEvent(new CustomEvent("emunshi:openkit"));
+    if ($("emOpenKitBtn")) $("emOpenKitBtn").addEventListener("click", openKit);
+    if ($("emOpenKitBtn2")) $("emOpenKitBtn2").addEventListener("click", openKit);
   }
 
   if (document.readyState === "loading") {
