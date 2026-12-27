@@ -115,13 +115,33 @@ _ANNEXURE_RE = re.compile(
 
 _ID_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("FIR", re.compile(r"\bFIR\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{2,24})", re.I)),
-    ("RTI", re.compile(r"\bRTI(?:\s*App(?:lication)?)?\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
+    ("RTI", re.compile(r"\bRTI(?:\s*(?:App(?:lication)?|Request|Appeal))?\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
     ("ARN", re.compile(r"\bARN\s*[:\-#]?\s*([A-Za-z0-9/\-]{4,28})", re.I)),
-    ("GRV", re.compile(r"\b(?:Grievance|Complaint|PGC)\s*(?:No\.?|ID|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
+    ("GRV", re.compile(r"\b(?:Grievance|Complaint|PGC)\s*(?:No\.?|Code|ID|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
     ("INV", re.compile(r"\bInvoice\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,24})", re.I)),
     ("TRK", re.compile(r"\b(?:Consignment|Tracking)\s*(?:No\.?|ID|#)?\s*[:\-]?\s*([A-Z]{2}\d{9}[A-Z]{2}|[A-Za-z0-9\-]{6,24})", re.I)),
     ("CASE", re.compile(r"\b(?:Case|Suit|C\.?S\.?|W\.?P\.?|Crl\.?\s*M\.?C\.?|CC|OA)\s*(?:No\.?)?\s*[:\-]?\s*([A-Za-z0-9()/\-]{3,24})", re.I)),
     ("REF", re.compile(r"\bRef(?:erence)?\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
+)
+
+# Universal slash-code or long numeric record identifier (e.g. DLJBD/R/2026/62396, 40094260013199)
+_RECORD_TOKEN_RE = re.compile(r"\b([A-Z]{2,8}/[A-Z0-9/\-]{4,28}|\d{11,18})\b")
+
+_PORTAL_HEADER_RE = re.compile(
+    r"^\s*(?:to\s*,|before\s+the\s+hon'?ble|in\s+the\s+(?:court|high\s+court|supreme\s+court)|"
+    r"action\s+history\s+of\b|online\s+rti\b|rti\s+online\b|complaint\s+code\b|"
+    r"grievance\s+(?:no|code|id)\b|details\s+of\s+application\s+status\b|date\s*/\s*time\s*:|"
+    r"home\s*$|measure\s*$|govt\.?\s+of\b|government\s+of\b|office\s+of\s+the\b|"
+    r"department\s+of\b|directorate\b|ministry\s+of\b|municipal\b|"
+    r"supporting\s+affidavit\b|vakalatnama\b|memo\s+of\s+parties\b|speed\s+post\b|india\s+post\b)",
+    re.I | re.M,
+)
+
+# Universal multi-line govt/statutory letterhead detection (top 2 lines of a page)
+_LETTERHEAD_RE = re.compile(
+    r"(?:^\s*office\s+of\s+the\b|\bgovt\.?\s+of\b|\bgovernment\s+of\b|"
+    r"^\s*ministry\s+of\b|^\s*department\s+of\b|^\s*directorate\s+of\b)",
+    re.I | re.M,
 )
 
 _DATE_RE = re.compile(
@@ -155,6 +175,7 @@ class ExtractedPage:
     is_duplicate: bool = False
     duplicate_of: Optional[str] = None
     duplicate_reason: Optional[str] = None
+    extracted_index_rows: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -274,9 +295,106 @@ def _extract_generic_ids(text: str, filename: str = "") -> List[str]:
                 if key not in seen:
                     seen.add(key)
                     found.append(key)
-            if len(found) >= 6:
+            if len(found) >= 8:
                 return found
     return found
+
+
+def _extract_record_tokens(text: str, limit_chars: int = 1800) -> set[str]:
+    """Extract normalized slash-codes (e.g. DLJBD/R/2026/62396) and long numeric IDs (11-18 digits)."""
+    return {
+        tok.upper().strip("/-")
+        for tok in _RECORD_TOKEN_RE.findall((text or "")[:limit_chars])
+        if any(c.isdigit() for c in tok)
+    }
+
+
+def is_index_page(text: str, filename: str = "") -> bool:
+    """
+    Robust universal detector for an INDEX / Table of Contents page even when buried
+    inside a multi-page merged PDF. Matches 'INDEX' + any 2 standard table column headers.
+    """
+    head_l = (text or "")[:1400].lower()
+    fname_l = os.path.basename(filename or "").lower()
+    if re.search(r"\bindex\b", fname_l):
+        return True
+    if re.search(r"\btable\s+of\s+contents\b", head_l[:500]):
+        return True
+    if re.search(r"(?:^|\n)\s*index\s*(?:$|\n)", head_l[:600]):
+        return True
+    if "index" in head_l:
+        col_hits = sum(
+            1
+            for kw in ("s. no", "s.no", "sr. no", "sr.no", "sl. no", "sl.no", "particulars", "description", "annexure", "page no", "page number")
+            if kw in head_l
+        )
+        if col_hits >= 2:
+            return True
+    return False
+
+
+def _normalize_annex_cell(raw: str) -> str:
+    s = " ".join(str(raw or "").split()).strip(" .:-|,")
+    if not s or s in ("—", "–", "-", "na", "n/a", "NA", "N/A", "nil", "NIL"):
+        return ""
+    m = _ANNEXURE_RE.search(s)
+    if m:
+        lbl = " ".join(m.group(1).upper().split()).replace(" ", "-")
+        lbl = re.sub(r"^([PARCD])(\d)", r"\1-\2", lbl)
+        return f"Annexure {lbl}"
+    if re.fullmatch(r"(?:[PARCD]\-?\d{1,3}[A-Z]?|[A-Z])", s, re.I):
+        lbl = re.sub(r"^([PARCD])(\d)", r"\1-\2", s.upper())
+        return f"Annexure {lbl}"
+    return ""
+
+
+def parse_index_rows_from_pdf_page(page: fitz.Page) -> List[Dict[str, Any]]:
+    """
+    Use PyMuPDF's built-in page.find_tables() to accurately read multi-line wrapped
+    INDEX table cells (S.No. | Particulars / Document | Annexure | Page No.).
+    """
+    rows_out: List[Dict[str, Any]] = []
+    try:
+        found = page.find_tables()
+    except Exception:
+        return []
+
+    for tb in (found.tables if found else []):
+        raw_rows = tb.extract() or []
+        if len(raw_rows) < 2:
+            continue
+        header = [" ".join((c or "").split()).strip().lower() for c in raw_rows[0]]
+        part_col = next((i for i, h in enumerate(header) if any(k in h for k in ("particular", "description", "document", "title"))), None)
+        sno_col = next((i for i, h in enumerate(header) if any(k in h for k in ("s. no", "s.no", "sr. no", "sr.no", "sl. no", "sl.no", "sno"))), None)
+        annex_col = next((i for i, h in enumerate(header) if "annex" in h or "exhibit" in h), None)
+        if part_col is None or (sno_col is None and annex_col is None):
+            continue
+
+        for raw_r in raw_rows[1:]:
+            if not raw_r:
+                continue
+            part = " ".join(str(raw_r[part_col] or "").split()).strip() if part_col < len(raw_r) else ""
+            if len(part) < 2:
+                continue
+            raw_sno = " ".join(str(raw_r[sno_col] or "").split()).strip() if (sno_col is not None and sno_col < len(raw_r)) else ""
+            raw_annex = str(raw_r[annex_col] or "") if (annex_col is not None and annex_col < len(raw_r)) else ""
+            annex = _normalize_annex_cell(raw_annex) or _normalize_annex_cell(part)
+
+            has_num = bool(raw_sno and raw_sno not in ("—", "–", "-"))
+            s_no = raw_sno.rstrip(".)").strip() if has_num else ""
+            raw_prefix = raw_sno if has_num else ""
+            if has_num and not raw_prefix.endswith((".", ")")):
+                raw_prefix = f"{raw_prefix}."
+            rows_out.append({
+                "s_no": s_no,
+                "raw_prefix": raw_prefix,
+                "has_numbering": has_num,
+                "particulars": part[:220],
+                "annexure": annex,
+            })
+        if rows_out:
+            break
+    return rows_out[:60]
 
 
 def _clean_stem_title(filename: str) -> str:
@@ -384,6 +502,7 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                     is_scanned = len(text) < SCANNED_TEXT_THRESHOLD
                     dhash_val: Optional[int] = None
                     thumb_bytes: Optional[bytes] = None
+                    idx_rows: List[Dict[str, Any]] = []
 
                     if is_scanned:
                         scale = min(1.5, max(0.35, THUMB_WIDTH_PX / max(1.0, rect.width)))
@@ -394,6 +513,8 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                         ocr_txt = _try_ocr_snippet(pil_img)
                         if ocr_txt:
                             text = ocr_txt
+                    elif is_index_page(text, fname):
+                        idx_rows = parse_index_rows_from_pdf_page(page)
 
                     all_pages.append(
                         ExtractedPage(
@@ -410,6 +531,7 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                             is_scanned=is_scanned,
                             dhash=dhash_val,
                             thumb_jpeg=thumb_bytes,
+                            extracted_index_rows=idx_rows,
                         )
                     )
             finally:
@@ -444,98 +566,128 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
 
 def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
     """
-    Deterministic, generic Indian legal role classifier (zero case-specific rules).
-    Returns (role, confidence).
+    Deterministic, heading-anchored Indian legal role classifier (zero case-specific rules).
+    Avoids false splits caused by incidental words (e.g. 'authorization', 'speed post')
+    appearing mid-body inside a pleading paragraph or 'LIST OF ENCLOSURES'.
     """
-    head = (text or "")[:1200]
-    head_l = head.lower()
+    raw = text or ""
+    title_zone = raw[:280]
+    title_l = title_zone.lower()
+    head_l = raw[:1200].lower()
     fname_l = os.path.basename(filename or "").lower()
-    combined = f"{fname_l}\n{head_l}"
+    # For very short pages (slips/receipts/maps), whole text is effectively the heading
+    is_short = len(raw.strip()) < 520
+    zone_l = head_l if is_short else title_l
+    combined_zone = f"{fname_l}\n{zone_l}"
 
-    # 1. INDEX
-    if (
-        re.search(r"(?:^|\n)\s*index\s*(?:$|\n)", head_l[:400])
-        or re.search(r"\btable\s+of\s+contents\b", head_l[:400])
-        or ("s.no" in head_l[:600] and ("particulars" in head_l[:600] or "description" in head_l[:600]) and ("page" in head_l[:600] or "annex" in head_l[:600]))
-        or re.search(r"\bindex\b", fname_l)
-    ):
-        return "INDEX", 0.94
+    # 1. INDEX (always check robustly)
+    if is_index_page(raw, filename):
+        return "INDEX", 0.96
 
-    # 2. COURT FEE / STAMP
-    if any(k in combined for k in ("e-court fee", "court fee receipt", "shcil", "stamp duty", "judicial stamp", "non-judicial stamp", "court_fee", "courtfee")):
+    # 2. COURT FEE / STAMP (heading zone or filename)
+    if any(k in combined_zone for k in ("e-court fee", "court fee receipt", "shcil", "stamp duty", "judicial stamp", "non-judicial stamp", "court_fee", "courtfee")):
         return "COURT_FEE_STAMP", 0.90
 
     # 3. FILING MEMO / CHECKLIST
-    if any(k in combined for k in ("filing memo", "memo of filing", "registry proforma", "scrutiny sheet", "e-filing acknowledgment")):
+    if any(k in combined_zone for k in ("filing memo", "memo of filing", "registry proforma", "scrutiny sheet", "e-filing acknowledgment")):
         return "FILING_MEMO", 0.88
 
     # 4. URGENCY APPLICATION
-    if any(k in combined for k in ("urgent application", "urgency application", "urgent hearing", "mentioning memo")):
+    if any(k in combined_zone for k in ("urgent application", "urgency application", "urgent hearing", "mentioning memo")):
         return "URGENCY_APPLICATION", 0.90
 
     # 5. LIST OF DATES / SYNOPSIS
-    if any(k in combined for k in ("list of dates", "dates and events", "synopsis and list of dates", "synopsis")):
+    if any(k in combined_zone for k in ("list of dates", "dates and events", "synopsis and list of dates", "synopsis")):
         return "LIST_OF_DATES_SYNOPSIS", 0.90
 
     # 6. MEMO OF PARTIES
-    if any(k in combined for k in ("memo of parties", "memorandum of parties", "array of parties")):
+    if any(k in combined_zone for k in ("memo of parties", "memorandum of parties", "array of parties")):
         return "MEMO_OF_PARTIES", 0.92
 
-    # 7. AUTHORIZATION (Vakalatnama / PoA / LoA / Board Resolution)
-    if any(k in combined for k in ("vakalatnama", "power of attorney", "letter of authorization", "board resolution", "authority letter", "vakalat")):
+    # 7. AUTHORIZATION (heading/standalone title only — never mid-pleading body mentions!)
+    if re.search(r"(?:^|\n)\s*(?:vakalatnama|power\s+of\s+attorney|letter\s+of\s+authori[sz]ation|board\s+resolution|authority\s+letter)\b", zone_l) or any(k in fname_l for k in ("vakalat", "power_of_attorney", "authorization", "authority_letter")):
         return "AUTHORIZATION", 0.92
 
-    # 8. PROOF OF SERVICE (check before generic receipts/annexures!)
-    if any(k in combined for k in (
+    # 8. PROOF OF SERVICE (heading/short slip only — never mid-pleading body mentions!)
+    if any(k in combined_zone for k in (
         "proof of service", "speed post", "postal receipt", "india post",
         "track consignment", "consignment no", "courier slip", "courier receipt",
-        "acknowledgment due", "served via email", "service affidavit",
+        "acknowledgment due", "service affidavit",
     )):
         return "PROOF_OF_SERVICE", 0.88
 
-    # 9. VERIFICATION / SUPPORTING AFFIDAVIT
-    is_aff_heading = bool(re.search(r"(?:^|\n)\s*(?:supporting\s+)?affidavit\b|statement of truth\b|deponent", head_l[:450]))
-    if is_aff_heading or ("solemnly affirm" in head_l and "plaint" not in fname_l and "petition" not in fname_l) or "affidavit" in fname_l:
+    # 9. VERIFICATION / SUPPORTING AFFIDAVIT (heading/standalone only!)
+    is_aff_heading = bool(re.search(r"(?:^|\n)\s*(?:supporting\s+)?affidavit\b|statement\s+of\s+truth\b", zone_l))
+    if is_aff_heading or ("solemnly affirm" in head_l and len(raw) < 2000 and "plaint" not in fname_l and "petition" not in fname_l) or "affidavit" in fname_l:
         return "VERIFICATION_OR_AFFIDAVIT", 0.88
 
-    # 10. Explicit ANNEXURE marker
-    if _ANNEXURE_RE.search(head[:400]) or _ANNEXURE_RE.search(fname_l):
+    # 10. Explicit ANNEXURE marker in heading zone or filename
+    if _ANNEXURE_RE.search(title_zone) or _ANNEXURE_RE.search(fname_l):
         return "ANNEXURE", 0.88
 
-    # 11. MAIN PLEADING (check before generic annexure keywords like 'notice' or 'order')
+    # 11. Portal / supporting documentary records BEFORE generic pleading terms like 'complaint'
+    if re.search(r"^\s*(?:action\s+history|online\s+rti|rti\s+online|complaint\s+code|grievance\s+(?:no|code|id)|details\s+of\s+application\s+status|date\s*/\s*time\s*:|measure\b|home\s*$)", title_l, re.M):
+        return "ANNEXURE", 0.82
+
+    # 12. MAIN PLEADING (check top heading / formal salutation)
     pleading_terms = (
         "plaint", "writ petition", "civil suit", "suit for ", "consumer complaint",
-        "complaint under section", "complaint u/s", "criminal appeal", "civil appeal",
-        "revision petition", "bail application", "anticipatory bail", "written statement",
-        "rejoinder", "replication", "counter affidavit", "original application",
-        "memorandum of appeal", "petition under article", "application under section",
+        "formal complaint", "complaint under section", "complaint u/s", "criminal appeal",
+        "civil appeal", "revision petition", "bail application", "anticipatory bail",
+        "written statement", "rejoinder", "replication", "counter affidavit",
+        "original application", "memorandum of appeal", "petition under article",
+        "application under section", "public grievances commission",
     )
-    if any(k in head_l[:700] for k in pleading_terms) or any(k in fname_l for k in ("plaint", "petition", "writ", "complaint", "appeal", "bail", "suit", "written_statement", "rejoinder", "reply")):
-        return "MAIN_PLEADING", 0.85
+    if any(k in title_l for k in pleading_terms) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or any(k in fname_l for k in ("plaint", "petition", "writ", "bail", "suit", "written_statement", "rejoinder")):
+        return "MAIN_PLEADING", 0.86
 
-    # 12. Supporting ANNEXURE documentary cues
+    # 13. Supporting ANNEXURE documentary cues
     annex_terms = (
         "sale deed", "gift deed", "lease deed", "agreement to sell", "agreement",
         "legal notice", "demand notice", "notice", "invoice", "tax invoice",
         "bill", "receipt", "bank statement", "certificate", "impugned order",
         "judgment", "order dated", "fir", "charge sheet", "final report",
-        "mlc", "post mortem", "medical record", "rti application", "grievance",
-        "portal printout", "representation", "driving licence", "insurance",
-        "site plan", "map", "photograph", "aadhaar", "pan card", "exhibit",
+        "mlc", "post mortem", "medical record", "rti application", "rti request",
+        "rti appeal", "grievance", "portal printout", "representation", "driving licence",
+        "insurance", "site plan", "map", "photograph", "aadhaar", "pan card", "exhibit",
+        "atr", "action taken report", "rejection",
     )
-    if any(k in combined for k in annex_terms):
-        return "ANNEXURE", 0.72
+    if any(k in combined_zone for k in annex_terms) or any(k in fname_l for k in ("annex", "map", "atr", "rti", "grievance", "notice", "deed")):
+        return "ANNEXURE", 0.74
 
-    if "hon'ble" in head_l[:400] and ("petitioner" in head_l or "plaintiff" in head_l or "complainant" in head_l):
+    if "hon'ble" in title_l and ("petitioner" in head_l or "plaintiff" in head_l or "complainant" in head_l):
         return "MAIN_PLEADING", 0.65
 
     return "MISC_UNCLASSIFIED", 0.45
 
 
+def _is_continuation_page(pg: ExtractedPage, prev_pg: ExtractedPage) -> bool:
+    """Detect pages that continue the preceding document mid-sentence or as scanned slip pages."""
+    if pg.is_scanned and not prev_pg.is_scanned and not is_index_page(pg.text, pg.source_name):
+        # Scanned attachment/endorsement immediately following a digital portal/tracker page
+        if prev_pg.role_hint if hasattr(prev_pg, "role_hint") else True:
+            if not _PORTAL_HEADER_RE.match((pg.text or "")[:120]):
+                return True
+    first_nonempty = next((ln.strip() for ln in (pg.text or "").splitlines() if ln.strip()), "")
+    if not first_nonempty:
+        return False
+    # Starts lowercase (e.g. "of the UGR", "complainant,", "it is sent to") or list sub-clause "(d)", "5. Please..."
+    if first_nonempty[0].islower():
+        return True
+    if re.match(r"^\([a-z0-9]{1,3}\)\s+", first_nonempty):
+        return True
+    if re.match(r"^\d{1,2}\.\s+[A-Z]", first_nonempty) and len(prev_pg.text or "") > 400:
+        return True
+    return False
+
+
 def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup]:
     """
-    Keep pages of the same uploaded file together, splitting ONLY when a page clearly
-    starts a strong distinct legal section (e.g., an INDEX page buried mid-PDF).
+    Keep pages of the same document together while universally splitting distinct
+    documents inside a single merged PDF:
+      - Always isolates any INDEX page as its own standalone INDEX group.
+      - Never splits mid-sentence continuation pages (lowercase / (d) / scanned slips).
+      - Splits on fresh letterhead/portal headers, heading-anchored role shifts, or new header IDs.
     """
     strong_split_roles = {
         "INDEX", "COURT_FEE_STAMP", "FILING_MEMO", "URGENCY_APPLICATION",
@@ -545,25 +697,40 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
     groups: List[DocumentGroup] = []
     cur_group: Optional[DocumentGroup] = None
     g_seq = 0
+    prev_header_tokens: set[str] = set()
 
     for pg in pages:
         role, conf = classify_text_role(pg.text, pg.source_name)
         annex_lbl = _extract_annexure_label(pg.text, pg.source_name)
+        curr_header_tokens = _extract_record_tokens(pg.text, limit_chars=260)
+        is_idx = (role == "INDEX") or is_index_page(pg.text, pg.source_name)
+        if is_idx:
+            role, conf = "INDEX", 0.96
 
         start_new = False
         if cur_group is None:
             start_new = True
         elif pg.file_id != cur_group.pages[-1].file_id:
             start_new = True
-        elif not pg.is_scanned:
-            # Split inside a multi-page PDF only on unmistakable new document boundaries
+        elif is_idx or cur_group.role == "INDEX":
+            # FORCED standalone INDEX split even inside a single merged PDF!
+            start_new = True
+        elif not _is_continuation_page(pg, cur_group.pages[-1]):
+            top_lines = [ln.strip() for ln in (pg.text or "").splitlines() if ln.strip()][:2]
+            first_line = top_lines[0] if top_lines else ""
+            top_two = "\n".join(top_lines)
             if role in strong_split_roles and role != cur_group.role and conf >= 0.88:
                 start_new = True
-            elif role == "INDEX" and cur_group.role != "INDEX":
-                start_new = True
-            elif cur_group.role == "INDEX" and role != "INDEX":
-                start_new = True
             elif annex_lbl and cur_group.annexure_label and annex_lbl.lower() != cur_group.annexure_label.lower():
+                start_new = True
+            elif _PORTAL_HEADER_RE.match(first_line) or (len(top_lines) >= 2 and _LETTERHEAD_RE.search(top_two)):
+                # Fresh letterhead / portal header / "To," pleading start
+                start_new = True
+            elif curr_header_tokens and prev_header_tokens and curr_header_tokens.isdisjoint(prev_header_tokens):
+                # Distinct primary record ID in header zone (e.g. Complaint 13199 vs 13388, RTI/R vs RTI/A)
+                start_new = True
+            elif not pg.is_scanned and cur_group.pages[-1].is_scanned:
+                # Digital page starting after a scanned endorsement/photo block
                 start_new = True
 
         if start_new:
@@ -593,6 +760,7 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
                 confidence=conf,
             )
             groups.append(cur_group)
+            prev_header_tokens = curr_header_tokens
         else:
             cur_group.pages.append(pg)
             if pg.source_name not in cur_group.source_names:
@@ -608,12 +776,16 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
                     cur_group.detected_ids.append(did)
             if not cur_group.group_key and cur_group.detected_ids:
                 cur_group.group_key = cur_group.detected_ids[0]
+            if curr_header_tokens:
+                prev_header_tokens = prev_header_tokens | curr_header_tokens
 
-    # Merge separate ANNEXURE groups that share an identical strong document ID (e.g. scattered portal printouts)
+    # Merge separate ANNEXURE groups ONLY when multiple files share an identical strong document ID
+    # (Skip merging inside Mode A multi-doc PDFs where Index-matching cleanly groups by row!)
     merged: List[DocumentGroup] = []
     key_to_group: Dict[str, DocumentGroup] = {}
+    has_any_index = any(g.role == "INDEX" for g in groups)
     for g in groups:
-        if g.role == "ANNEXURE" and g.group_key and not g.annexure_label:
+        if not has_any_index and g.role == "ANNEXURE" and g.group_key and not g.annexure_label:
             existing = key_to_group.get(g.group_key)
             if existing is not None:
                 existing.pages.extend(g.pages)
@@ -748,7 +920,7 @@ def _extract_case_header_heuristic(groups: List[DocumentGroup]) -> Tuple[str, st
                 clean = " ".join(line.split()).strip()
                 low = clean.lower()
                 if any(k in low for k in ("before the hon'ble", "in the court of", "in the high court", "in the supreme court", "nclt", "commission", "tribunal")):
-                    court_name = re.sub(r"^(?:before the hon'ble|in the)\s+", "", clean, flags=re.I).strip(" :.")
+                    court_name = re.sub(r"^(?:before the hon'ble|in the)\s+", "", clean, flags=re.I).strip(" ,:.")
                     break
         if not case_title:
             m = re.search(r"([A-Za-z][A-Za-z0-9\s.,&'()\-]{2,45}\s+(?:v\.?|vs\.?|versus)\s+[A-Za-z][A-Za-z0-9\s.,&'()\-]{2,45})", txt, re.I)
@@ -850,33 +1022,102 @@ def parse_index_rows(index_text: str) -> List[Dict[str, Any]]:
     return rows[:60]
 
 
-def _match_score(row: Dict[str, str], group: DocumentGroup) -> float:
+def _match_score(
+    row: Dict[str, Any],
+    group: DocumentGroup,
+    common_tokens: Optional[set[str]] = None,
+) -> float:
     part = row.get("particulars", "")
+    part_l = part.lower()
     row_annex = (row.get("annexure") or "").lower().strip()
     g_annex = (group.annexure_label or "").lower().strip()
+    head_txt = group.pages[0].text[:320] if group.pages else ""
+    body_txt = "\n".join(p.text[:900] for p in group.pages[:2])
+    head_l = head_txt.lower()
+    common_tokens = common_tokens or set()
+
+    # Guard: a MAIN_PLEADING citing an annexure ID must NEVER be hijacked into an ANNEXURE row!
+    if group.role == "MAIN_PLEADING" and row_annex:
+        return -100.0
+    # Guard: an ANNEXURE / portal page must NOT steal a non-annexure MAIN_PLEADING row
+    row_role, _ = classify_text_role(part, part)
+    if row_role == "MAIN_PLEADING" and group.role != "MAIN_PLEADING":
+        return -60.0
+
+    # 1. Extract record-ID tokens first so exact rare header IDs are never vetoed by portal label quirks
+    # (e.g. portals printing "RTI Request No." above an Appeal code like DEPT/A/2026/60924)
+    row_rec_toks = _extract_record_tokens(part, limit_chars=400)
+    rare_row_toks = row_rec_toks - common_tokens
+    head_rec_toks = _extract_record_tokens(head_txt, limit_chars=320)
+    body_rec_toks = _extract_record_tokens(body_txt, limit_chars=1800)
+    exact_rare_head_hit = bool(rare_row_toks and rare_row_toks.intersection(head_rec_toks))
+    exact_rare_body_hit = bool(rare_row_toks and rare_row_toks.intersection(body_rec_toks))
+
+    # Request vs Appeal conflict detection (universal for RTI, Consumer, Tribunal, Court appeals)
+    # Compare position of FIRST /A/ vs /R/ code in top 700 chars (handles RTI Online portals where
+    # "Submit First Appeal" appears in nav bar on EVERY page, and where "Action History of RTI Request No."
+    # prints an appeal code /A/YYYY/NNNNN first).
+    row_is_appeal = "appeal" in part_l
+    row_is_request = ("request" in part_l) and not row_is_appeal
+    top_scope = body_txt[:700]
+    m_app = re.search(r"/A/\d{4}/\d+", top_scope, re.I)
+    m_req = re.search(r"/R/\d{4}/\d+", top_scope, re.I)
+    if m_app and (not m_req or m_app.start() < m_req.start()):
+        grp_has_appeal_code, grp_has_request_code = True, False
+    elif m_req and (not m_app or m_req.start() < m_app.start()):
+        grp_has_appeal_code, grp_has_request_code = False, True
+    else:
+        grp_has_appeal_code, grp_has_request_code = False, False
+    grp_is_appeal = grp_has_appeal_code or bool(re.search(r"rti\s+appeal\s+form|(?<!submit\s)first\s+appeal", head_l))
+    grp_is_request = (grp_has_request_code or bool(re.search(r"rti\s+request\s+form", head_l))) and not grp_is_appeal
 
     score = 0.0
-    # 1. Exact ID match
+    # 1a. Record-ID token match (exact rare header ID wins unconditionally; common cross-refs down-weighted)
+    if exact_rare_head_hit:
+        score += 140.0
+    elif row_rec_toks and not ((row_is_request and grp_is_appeal) or (row_is_appeal and grp_is_request)):
+        if exact_rare_body_hit:
+            score += 45.0
+        elif row_rec_toks.intersection(head_rec_toks):
+            # Common case/account reference ID gets modest weight only
+            score += 20.0
     row_ids = set(_extract_generic_ids(part))
-    if row_ids and row_ids.intersection(group.detected_ids):
-        score += 100.0
+    if row_ids and row_ids.intersection(group.detected_ids) and not ((row_is_request and grp_is_appeal) or (row_is_appeal and grp_is_request)):
+        rare_hit = any(rid.split(":", 1)[-1] not in common_tokens for rid in row_ids.intersection(group.detected_ids))
+        score += 100.0 if rare_hit else 15.0
 
     # 2. Exact Annexure label match
     if row_annex and g_annex:
         if row_annex == g_annex:
             score += 85.0
         else:
-            # Penalize mismatched annexure letters (Annexure A must not match Annexure B!)
             score -= 60.0
 
-    # 3. Role hint bonus
-    row_role, _ = classify_text_role(part, part)
+    # 3. Role hint bonus + sharp document-type disambiguation
     if row_role == group.role and group.role != "MISC_UNCLASSIFIED":
-        score += 24.0
+        score += 30.0
+    if row_is_appeal and grp_is_appeal:
+        score += 95.0
+    elif row_is_appeal and grp_is_request:
+        score -= 80.0
+    if row_is_request and grp_is_request:
+        score += 70.0
+    elif row_is_request and grp_is_appeal:
+        score -= 80.0
+    if "authorization" in part_l and group.role != "AUTHORIZATION":
+        score -= 65.0
+    if row_role == "MAIN_PLEADING" and group.role == "MAIN_PLEADING":
+        score += 80.0
+    if ("atr" in part_l or "action taken" in part_l) and ("atr" in head_l or "action taken" in head_l):
+        score += 55.0
+    if "map" in part_l and ("map" in head_l or "measure" in head_l or "distance" in head_l):
+        score += 75.0
+    if ("rejection" in part_l or "application status" in part_l) and ("application status" in head_l or "reject" in head_l or "date/time" in head_l or head_l.strip().startswith("home")):
+        score += 65.0
 
     # 4. Semantic token overlap
     row_toks = _tokenize(part)
-    grp_toks = _tokenize(f"{group.title} {' '.join(group.source_names)} {group.pages[0].text[:350]}")
+    grp_toks = _tokenize(f"{group.title} {' '.join(group.source_names)} {head_txt}")
     if row_toks and grp_toks:
         overlap = len(row_toks.intersection(grp_toks))
         ratio = overlap / max(1, min(len(row_toks), 6))
@@ -929,8 +1170,14 @@ def _sort_groups(
                 primary_index.pages.extend(extra_idx.pages)
                 primary_index.source_names.extend(extra_idx.source_names)
 
-        idx_text = "\n".join(p.text for p in primary_index.pages if p.text)
-        rows = parse_index_rows(idx_text)
+        # Prefer PyMuPDF find_tables() structured table extraction first (handles wrapped multi-line cells!)
+        rows: List[Dict[str, Any]] = []
+        for ip in primary_index.pages:
+            if ip.extracted_index_rows:
+                rows.extend(ip.extracted_index_rows)
+        if not rows:
+            idx_text = "\n".join(p.text for p in primary_index.pages if p.text)
+            rows = parse_index_rows(idx_text)
         if not rows and ai_index_rows:
             for r in ai_index_rows:
                 part = str(r.get("particulars") or "").strip()
@@ -940,49 +1187,67 @@ def _sort_groups(
                         "s_no": raw_sno,
                         "raw_prefix": f"{raw_sno}." if raw_sno else "",
                         "has_numbering": bool(raw_sno),
-                        "particulars": part[:160],
-                        "annexure": str(r.get("annexure") or "").strip(),
+                        "particulars": part[:220],
+                        "annexure": _normalize_annex_cell(str(r.get("annexure") or "")),
                     })
 
         if rows:
             ordered: List[DocumentGroup] = [primary_index]
             used_gids: set[str] = set()
+            row_to_groups: Dict[int, List[DocumentGroup]] = {}
 
-            # Compute global best row->group greedy assignment (highest score first)
-            pairs: List[Tuple[float, int, DocumentGroup]] = []
-            for r_idx, row in enumerate(rows):
-                r_role, _ = classify_text_role(row["particulars"], row["particulars"])
-                if r_role == "INDEX":
-                    continue
-                for g in other_groups:
-                    sc = _match_score(row, g)
-                    if sc >= 24.0:
-                        pairs.append((sc, r_idx, g))
-            pairs.sort(key=lambda x: x[0], reverse=True)
+            # Identify overly common cross-referenced IDs (appearing in 4+ groups) so they don't hijack matching
+            token_doc_freq: Dict[str, int] = {}
+            for g in other_groups:
+                toks = _extract_record_tokens(g.pages[0].text, limit_chars=400) if g.pages else set()
+                for tk in toks:
+                    token_doc_freq[tk] = token_doc_freq.get(tk, 0) + 1
+            common_tokens = {tk for tk, cnt in token_doc_freq.items() if cnt >= 4}
 
-            row_to_group: Dict[int, DocumentGroup] = {}
-            for sc, r_idx, g in pairs:
-                if r_idx in row_to_group or g.group_id in used_gids:
-                    continue
-                row_to_group[r_idx] = g
-                used_gids.add(g.group_id)
-                row = rows[r_idx]
-                g.matched_index_row = r_idx
-                g.index_row_order = r_idx
-                g.index_raw_prefix = str(row.get("raw_prefix") or "")
-                g.index_particulars = str(row.get("particulars") or g.title)
-                g.index_annexure = str(row.get("annexure") or "")
-                g.index_has_numbering = bool(row.get("has_numbering"))
-                if g.index_annexure and not g.annexure_label:
-                    g.annexure_label = g.index_annexure
+            # Assign each non-INDEX group to its SINGLE best-matching Index row
+            # (allows multi-part records like tracker + ATR letter or RTI form + action history to group cleanly!)
+            for g in other_groups:
+                best_sc = 0.0
+                best_r_idx: Optional[int] = None
+                for r_idx, row in enumerate(rows):
+                    r_role, _ = classify_text_role(row["particulars"], row["particulars"])
+                    if r_role == "INDEX":
+                        continue
+                    sc = _match_score(row, g, common_tokens=common_tokens)
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_r_idx = r_idx
+                if best_r_idx is not None and best_sc >= 22.0:
+                    row_to_groups.setdefault(best_r_idx, []).append(g)
+                    used_gids.add(g.group_id)
 
             for r_idx, row in enumerate(rows):
                 r_role, _ = classify_text_role(row["particulars"], row["particulars"])
                 if r_role == "INDEX":
                     continue
-                matched = row_to_group.get(r_idx)
-                if matched:
-                    ordered.append(matched)
+                matched_list = row_to_groups.get(r_idx) or []
+                if matched_list:
+                    # Merge multi-part segments mapped to this single Index row into one contiguous group
+                    # (put the primary form/tracker/longest page first)
+                    matched_list.sort(key=lambda gg: (0 if "form details" in gg.pages[0].text[:120].lower() or "complaint code" in gg.pages[0].text[:120].lower() else 1, -len(gg.pages)))
+                    head_g = matched_list[0]
+                    for extra_g in matched_list[1:]:
+                        head_g.pages.extend(extra_g.pages)
+                        for sn in extra_g.source_names:
+                            if sn not in head_g.source_names:
+                                head_g.source_names.append(sn)
+                        for did in extra_g.detected_ids:
+                            if did not in head_g.detected_ids:
+                                head_g.detected_ids.append(did)
+                    head_g.matched_index_row = r_idx
+                    head_g.index_row_order = r_idx
+                    head_g.index_raw_prefix = str(row.get("raw_prefix") or "")
+                    head_g.index_particulars = str(row.get("particulars") or head_g.title)
+                    head_g.index_annexure = str(row.get("annexure") or "")
+                    head_g.index_has_numbering = bool(row.get("has_numbering"))
+                    if head_g.index_annexure and not head_g.annexure_label:
+                        head_g.annexure_label = head_g.index_annexure
+                    ordered.append(head_g)
                 else:
                     label = row.get("annexure") or (f"S.No. {row['s_no']}" if row.get("s_no") else row["particulars"][:32])
                     missing_items.append({
@@ -1112,8 +1377,7 @@ def analyze_legal_bundle(
             "duplicate_of": p.duplicate_of,
             "reason": p.duplicate_reason,
         }
-        for g in groups
-        for p in g.pages
+        for p in pages
         if p.is_duplicate
     ]
 
@@ -1312,8 +1576,8 @@ def _format_index_bookmark_title(g: DocumentGroup) -> str:
     if g.index_has_numbering and g.index_raw_prefix:
         prefix = g.index_raw_prefix.strip()
         if not title.lower().startswith(prefix.lower()):
-            return f"{prefix} {title}"[:110]
-    return title[:110]
+            return f"{prefix} {title}"[:160]
+    return title[:160]
 
 
 def _overlay_links_on_uploaded_index(

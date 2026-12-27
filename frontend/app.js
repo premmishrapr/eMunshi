@@ -828,9 +828,10 @@
       if ($("lsCaseTitle")) $("lsCaseTitle").value = data.case_title || "";
       const modeBadge = $("lsModeBadge");
       if (modeBadge) {
-        modeBadge.textContent =
-          (data.mode === "index_first" ? "Index-First Mode" : "Auto-Index Mode") +
-          (data.ai_used ? " · AI" : " · Rules");
+        const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
+        const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
+        const modeTxt = data.mode === "index_first" ? "Mode: index_first (INDEX moved to Page 1)" : "Mode: hierarchy_auto_index";
+        modeBadge.textContent = `${modeTxt} · ${data.ai_used ? "AI" : "Rules"} · Missing: ${missCnt} · Dupes: ${dupCnt}`;
       }
       renderLegalSortAudit();
       $("lsAuditWrap").classList.remove("hidden");
