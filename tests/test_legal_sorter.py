@@ -1288,6 +1288,166 @@ def test_taxonomy_commercial_and_14digit_rotated_scan() -> None:
     print("TAXONOMY_COMMERCIAL_AND_14DIGIT_ROTATED_OK")
 
 
+def test_audit_7_regression_fixes() -> None:
+    """
+    Regression tests for the 7 real-world audit fixes:
+      1. 3-page MAIN_PLEADING mentioning 'Action History' / 'Status Report' in Enclosures stays strictly 1->2->3.
+      2. Missing Enclosures cross-check flags Undertaking / Legal Notice / Speed Post Tracking.
+      3. 12-row long-title Index fits on 1 single page with ZERO orphan blank S.No. rows.
+      4. AUTHORIZATION core pleading Index row has blank index_annexure_col (no misleading ANNEXURE A).
+      5. TRUE COPY corner stamp lifts above bottom-right footer URLs inside an opaque white pill box.
+      6. Page X of M & ANNEXURE P-4 have clean vertical separation on scanned/rotated letterhead pages.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        idx_pdf = _make_text_pdf(os.path.join(tmp, "idx.pdf"), [
+            "INDEX\nS.No. | Particulars | Annexure | Page No.\n"
+            "1. Formal Complaint before Public Grievances Commission (PGC)\n"
+            "2. Letter of Authorization signed by Applicant | Annexure A\n"
+            "3. Application Rejection Receipt (ARN: 207801778889) | Annexure B\n"
+            "4. Site Measurement Map | Annexure C\n"
+            "5. Grievance Portal Record No. 40094260013199 Tracker & Official Letter (dated 14/10/2026) | Annexure D\n"
+            "6. Grievance Portal Record No. 40094260013388 Tracker (dated 10/11/2026) | Annexure E\n"
+            "7. Online RTI Request Form (DEPT/R/2026/10001) | Annexure F\n"
+            "8. First Appeal Form (DEPT/A/2026/20002) | Annexure G\n",
+        ])
+        comp_pdf = _make_text_pdf(os.path.join(tmp, "comp.pdf"), [
+            "BEFORE THE HON'BLE PUBLIC GRIEVANCES COMMISSION\nFORMAL COMPLAINT\nPAGE_MARKER_ONE\nOpening facts of complaint.",
+            "PAGE_MARKER_TWO\nSubmissions and legal grounds continued on second page.",
+            "PAGE_MARKER_THREE\nPRAYER: Direct appropriate action.\nLIST OF ENCLOSURES:\n"
+            "1. Copy of Undertaking\n"
+            "2. Legal Notice dated 01/10/2026\n"
+            "3. Speed Post Tracking Receipt\n"
+            "4. RTI Action History and Status Report (DEPT/R/2026/10001)\n",
+        ])
+        auth_pdf = _make_text_pdf(os.path.join(tmp, "auth.pdf"), [
+            "LETTER OF AUTHORIZATION\nI hereby authorize my representative to appear before the Commission.",
+        ])
+        rej_pdf = _make_text_pdf(os.path.join(tmp, "rej.pdf"), [
+            "Details Of Application Status:\nARN: 207801778889\nRejected.",
+        ])
+        map_pdf = _make_text_pdf(os.path.join(tmp, "map.pdf"), [
+            "SITE PLAN MAP\nMeasure distance 15 meters from main road.",
+        ])
+        grv1_tr = _make_text_pdf(os.path.join(tmp, "grv1.pdf"), [
+            "Complaint Code : 40094260013199\nStatus: Forwarded\n1/2",
+            "it is forwarded for field verification.\n2/2",
+        ])
+        grv1_ltr = os.path.join(tmp, "grv1_ltr.pdf")
+        ld = fitz.open()
+        lp = ld.new_page(width=595.28, height=841.89)
+        lp.insert_textbox(
+            fitz.Rect(50, 22, 545, 780),
+            "OFFICE OF THE EXECUTIVE ENGINEER\nDt.-14-10-2026\nAction Taken Report for Grievance 40094260013199\nDepartment response letter.",
+            fontsize=11, fontname="tiro",
+        )
+        lp.set_rotation(90)
+        ld.save(grv1_ltr)
+        ld.close()
+
+        grv2_tr = _make_text_pdf(os.path.join(tmp, "grv2.pdf"), [
+            "Complaint Code : 40094260013388\nStatus: Closed on 10/11/2026\nhttps://example.gov.in/ComplaintTracker",
+        ])
+        # RTI doc with footer URL in bottom-right corner to verify TRUE COPY pill lifts cleanly above URL!
+        rti_path = os.path.join(tmp, "rti.pdf")
+        rd = fitz.open()
+        rp = rd.new_page(width=595.28, height=841.89)
+        rp.insert_textbox(fitz.Rect(50, 60, 545, 400), "Online RTI Request Form Details\nRegistration Number\nDEPT/R/2026/10001\nRequest details.", fontsize=11)
+        rp.insert_text(fitz.Point(340, 822), "https://rtionline.delhi.gov.in/view?id=10001", fontsize=8.5, fontname="helv")
+        rd.save(rti_path)
+        rd.close()
+
+        rti_app = _make_text_pdf(os.path.join(tmp, "rti_app.pdf"), [
+            "Online RTI Appeal Form Details\nRegistration Number\nDEPT/A/2026/20002\nAppeal details.",
+        ])
+
+        rep = analyze_legal_bundle([
+            {"filename": "idx.pdf", "path": idx_pdf},
+            {"filename": "comp.pdf", "path": comp_pdf},
+            {"filename": "auth.pdf", "path": auth_pdf},
+            {"filename": "rej.pdf", "path": rej_pdf},
+            {"filename": "map.pdf", "path": map_pdf},
+            {"filename": "grv1.pdf", "path": grv1_tr},
+            {"filename": "grv1_ltr.pdf", "path": grv1_ltr},
+            {"filename": "grv2.pdf", "path": grv2_tr},
+            {"filename": "rti.pdf", "path": rti_path},
+            {"filename": "rti_app.pdf", "path": rti_app},
+        ], use_ai=False, annexure_style="P")
+
+        # 2. Missing Enclosures cross-check
+        miss_enc = [m["label"].lower() for m in rep["compliance"]["missing_enclosures"]]
+        assert any("undertaking" in x for x in miss_enc), f"Missing Undertaking not flagged: {miss_enc}"
+        assert any("legal notice" in x for x in miss_enc), f"Missing Legal Notice not flagged: {miss_enc}"
+        assert any("tracking" in x for x in miss_enc), f"Missing Speed Post Tracking not flagged: {miss_enc}"
+        assert any(w["code"] == "MISSING_ENCLOSURE" for w in rep["warnings"])
+
+        out_pdf = os.path.join(tmp, "audit7_out.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            missing_items=rep["missing_items"], skip_duplicates=True,
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+            stamp_true_copy=True, true_copy_style="corner",
+        )
+        # 3. Single-page Index (zero spillover!)
+        assert meta["index_pages"] == 1, f"Expected 1-page Index, got {meta['index_pages']}"
+
+        manifest = meta["manifest_items"]
+        # 4. AUTHORIZATION row has NO misleading ANNEXURE A in Index column
+        auth_mi = [m for m in manifest if m["role"] == "AUTHORIZATION"][0]
+        assert auth_mi["index_annexure_col"] == "" and auth_mi["annexure_code"] == "", f"AUTH had misleading annexure col: {auth_mi}"
+
+        doc = fitz.open(out_pdf)
+        try:
+            # 1. MAIN_PLEADING stays strictly 1 -> 2 -> 3 (NEVER 3 -> 1 -> 2!)
+            assert "PAGE_MARKER_ONE" in doc[1].get_text("text")
+            assert "PAGE_MARKER_TWO" in doc[2].get_text("text")
+            assert "PAGE_MARKER_THREE" in doc[3].get_text("text")
+
+            # 3b. Zero orphan continuation rows in rendered Index table
+            tbls = doc[0].find_tables()
+            assert tbls.tables, "No table detected on Index page"
+            trows = tbls.tables[0].extract()
+            for r in trows[1:]:
+                assert (r[0] or "").strip(), f"Orphan row with blank S.No. found: {r}"
+
+            # 5. TRUE COPY on RTI page lifts above bottom-right footer URL
+            rti_mi = [m for m in manifest if "10001" in m["title"]][0]
+            rti_pg = doc[rti_mi["start_page"] - 1]
+            url_rect = None
+            tc_rect = None
+            for blk in rti_pg.get_text("dict")["blocks"]:
+                for ln in blk.get("lines", []):
+                    tx = "".join(sp["text"] for sp in ln["spans"])
+                    if "rtionline.delhi.gov.in" in tx:
+                        url_rect = fitz.Rect(ln["bbox"])
+                    if "TRUE COPY" in tx:
+                        tc_rect = fitz.Rect(ln["bbox"])
+            assert url_rect is not None and tc_rect is not None, f"Missing URL or TRUE COPY: url={url_rect}, tc={tc_rect}"
+            assert tc_rect.y1 <= url_rect.y0 + 1.0, f"TRUE COPY overlapped footer URL: tc={tc_rect}, url={url_rect}"
+
+            # 6. Rotated official letter (ANNEXURE P-4) shows Page X of M cleanly above ANNEXURE P-4
+            ltr_mi = [m for m in manifest if "Action Taken" in m["title"] or m["annexure_code"] == "ANNEXURE P-4"][0]
+            lpg = doc[ltr_mi["stamp_page_idx0"]]
+            body_m = len(doc) - 1
+            expected_pn = f"Page {ltr_mi['body_start']} of {body_m}"
+            pn_vr, ax_vr = None, None
+            for blk in lpg.get_text("dict")["blocks"]:
+                for ln in blk.get("lines", []):
+                    tx = "".join(sp["text"] for sp in ln["spans"])
+                    vr = fitz.Rect(ln["bbox"]) * lpg.rotation_matrix
+                    if expected_pn in tx:
+                        pn_vr = vr
+                    if ltr_mi["annexure_code"] in tx:
+                        ax_vr = vr
+            assert pn_vr is not None and ax_vr is not None, f"Missing stamps on {ltr_mi['annexure_code']}: pn={pn_vr}, ax={ax_vr}"
+            assert pn_vr.y1 < ax_vr.y0, f"Page number overlapped Annexure badge: pn={pn_vr}, ax={ax_vr}"
+        finally:
+            doc.close()
+
+    print("AUDIT_7_REGRESSION_FIXES_OK")
+
+
 if __name__ == "__main__":
     test_mode_b_auto_index_links_and_toc_sync()
     test_mode_a_numbered_index_strict_toc_and_links()
@@ -1304,4 +1464,5 @@ if __name__ == "__main__":
     test_fixture_mixed_rotated_scan_standalone_id()
     test_fixture_sec_138_ni_act_and_new_features()
     test_taxonomy_commercial_and_14digit_rotated_scan()
+    test_audit_7_regression_fixes()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")

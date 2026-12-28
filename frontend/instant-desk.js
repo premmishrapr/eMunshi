@@ -1081,6 +1081,16 @@
         rows.push(`<div class="em-pf-row warn"><span>⚠ No clear verification / signature cue detected. Verify signing page before filing.</span></div>`);
       }
 
+      // 6. Missing Enclosures cross-check from MAIN_PLEADING Enclosures / List of Documents
+      const missEnc = Array.isArray(comp.missing_enclosures) ? comp.missing_enclosures : [];
+      if (missEnc.length > 0) {
+        warnCount++;
+        const encLabels = missEnc.slice(0, 4).map((m) => m.label).join(", ");
+        rows.push(`<div class="em-pf-row warn"><span>⚠ Missing Enclosures cited in pleading (${missEnc.length}): ${escHtml(encLabels)}${missEnc.length > 4 ? "…" : ""}</span></div>`);
+      } else {
+        rows.push(`<div class="em-pf-row ok"><span>✓ No missing enclosures flagged from pleading references.</span></div>`);
+      }
+
       listEl.innerHTML = rows.join("");
       if (badgeEl) {
         badgeEl.textContent = warnCount === 0 ? "Ready to File ✓" : `${warnCount} Check(s) to Review`;
@@ -2328,9 +2338,9 @@
             const tcLbl = "TRUE COPY";
             const tcw = fontBold.widthOfTextAtSize(tcLbl, 8.5);
             const tx0 = box.x + box.width - tcw - 28;
-            const ty0 = box.y + 18;
-            addedPage.drawRectangle({ x: tx0, y: ty0, width: tcw + 12, height: 15, color: rgb(1, 1, 1), borderColor: rgb(0.24, 0.28, 0.34), borderWidth: 0.7 });
-            addedPage.drawText(tcLbl, { x: tx0 + 6, y: ty0 + 4.5, size: 8.5, font: fontBold, color: rgb(0.24, 0.28, 0.34) });
+            let ty0 = box.y + 22;
+            addedPage.drawRectangle({ x: tx0, y: ty0, width: tcw + 12, height: 15, color: rgb(1, 1, 1), opacity: 0.92, borderColor: rgb(0.20, 0.24, 0.32), borderWidth: 0.7 });
+            addedPage.drawText(tcLbl, { x: tx0 + 6, y: ty0 + 4.5, size: 8.2, font: fontBold, color: rgb(0.20, 0.24, 0.32) });
           }
         }
       }

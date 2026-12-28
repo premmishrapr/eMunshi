@@ -1403,6 +1403,123 @@ def extract_filing_metadata(
     }
 
 
+def extract_missing_enclosures(
+    ordered_groups: List[DocumentGroup],
+) -> List[Dict[str, str]]:
+    """
+    Scan MAIN_PLEADING pages for an 'Enclosures' / 'List of Enclosures' / 'List of Documents'
+    block and cross-check mentioned items against all other uploaded groups in the bundle.
+    """
+    pleading_text = "\n".join(
+        p.text for g in ordered_groups if g.role == "MAIN_PLEADING" for p in g.pages if p.text
+    )
+    if not pleading_text:
+        return []
+
+    enc_match = re.search(
+        r"(?:^|\n)\s*(?:\d+[\.\)]\s*)?(?:list\s+of\s+(?:enclosures|documents(?:\s+enclosed)?|annexures)|"
+        r"enclosures?(?:\s+attached|\s+enclosed)?|documents?\s+attached)\s*[:\-–—]?\s*\n([\s\S]{10,1800})",
+        pleading_text,
+        re.I,
+    )
+    if not enc_match:
+        return []
+
+    block = enc_match.group(1)
+    # Stop at common trailing blocks (signature / verification / prayer / place / date)
+    stop_m = re.search(
+        r"(?:^|\n)\s*(?:yours\s+faithfully|thank(?:ing)?\s+you|verification\b|place\s*:|date\s*:|"
+        r"sd/[-–]?|\(\s*signature|advocate\s+for|petitioner\s*/|complainant\s*$)",
+        block,
+        re.I,
+    )
+    if stop_m:
+        block = block[:stop_m.start()]
+
+    # Collect raw items (numbered, bulleted, or annexure lines)
+    raw_items: List[str] = []
+    for ln in block.splitlines():
+        s = " ".join(ln.split()).strip()
+        if not s or len(s) < 4:
+            continue
+        m_item = re.match(r"^(?:(?:\d{1,2}|[a-z]|[ivx]{1,4})[\.\)]\s*|[\-•\*]\s+)(.+)", s, re.I)
+        if m_item:
+            raw_items.append(m_item.group(1).strip())
+        elif raw_items and (s[0].islower() or len(raw_items[-1]) < 45):
+            raw_items[-1] = f"{raw_items[-1]} {s}"
+        elif re.search(r"\b(?:annex(?:ure)?|copy\s+of|receipt|notice|undertaking|affidavit|certificate|letter|report|bill|invoice|order|fir|mlc|cheque)\b", s, re.I):
+            raw_items.append(s)
+
+    if not raw_items:
+        return []
+
+    other_groups = [g for g in ordered_groups if g.role not in ("MAIN_PLEADING", "INDEX")]
+    other_hay = " ".join(
+        f"{g.title} {g.annexure_label} {g.index_particulars} {g.index_annexure} {' '.join(g.source_names)} "
+        + " ".join((p.text or "")[:600] for p in g.pages[:2])
+        for g in other_groups
+    ).lower()
+    other_ids: set[str] = set()
+    for g in other_groups:
+        for p in g.pages[:2]:
+            other_ids |= extract_reference_ids(p.text, limit_chars=1200)
+    other_toks = _tokenize(other_hay)
+    generic_ignore = {
+        "copy", "copies", "true", "original", "document", "documents", "enclosed",
+        "attached", "herewith", "along", "signed", "self", "attested", "dated",
+        "annexure", "letter", "regarding", "front", "back", "form", "page",
+    }
+
+    missing: List[Dict[str, str]] = []
+    seen_labels: set[str] = set()
+    for raw in raw_items[:20]:
+        cleaned = re.sub(r"\s+", " ", raw).strip(" .,:;-")
+        if len(cleaned) < 4:
+            continue
+        low = cleaned.lower()
+        key = low[:60]
+        if key in seen_labels:
+            continue
+        seen_labels.add(key)
+
+        # 1. Exact reference ID hit
+        item_ids = extract_reference_ids(cleaned, limit_chars=300)
+        if item_ids and item_ids.intersection(other_ids):
+            continue
+        # 2. Exact Annexure code match
+        ax_m = _ANNEXURE_RE.search(cleaned)
+        if ax_m:
+            ax_tok = re.sub(r"\s+", "", ax_m.group(1)).lower()
+            if any(re.sub(r"\s+", "", (g.annexure_label or g.index_annexure or "")).lower().endswith(ax_tok) for g in other_groups if (g.annexure_label or g.index_annexure)):
+                continue
+        # 3. Meaningful non-numeric keyword / phrase match (ignore bare date numbers like 01, 10, 2026!)
+        toks = {t for t in (_tokenize(cleaned) - generic_ignore) if not t.isdigit()}
+        if not toks:
+            continue
+        # Require exact high-signal phrase when explicitly cited in Enclosures
+        matched = False
+        if "legal notice" in low:
+            matched = "legal notice" in other_hay
+        elif "demand notice" in low:
+            matched = "demand notice" in other_hay
+        elif "pgc notice" in low:
+            matched = "pgc notice" in other_hay or ("pgc" in other_toks and "notice" in other_toks)
+        elif len(toks.intersection(other_toks)) >= min(2, len(toks)):
+            matched = True
+        elif any(len(t) >= 6 and t in other_toks for t in toks) and len(toks) <= 2:
+            matched = True
+        # Require key noun itself (undertaking / tracking / affidavit / vakalatnama) if explicitly named
+        for critical_noun in ("undertaking", "tracking", "affidavit", "vakalatnama"):
+            if critical_noun in low and critical_noun not in other_hay:
+                matched = False
+        if not matched:
+            missing.append({
+                "label": cleaned[:110],
+                "reason": "Mentioned in pleading Enclosures / List of Documents but no matching upload detected.",
+            })
+    return missing
+
+
 def compute_compliance_report(
     pages: List[ExtractedPage],
     ordered_groups: List[DocumentGroup],
@@ -1468,6 +1585,7 @@ def compute_compliance_report(
             "prayer", "relief sought", "place:", "date:",
         )
     )
+    missing_enclosures = extract_missing_enclosures(ordered_groups)
     ocr_st = check_tesseract_status()
     preset_limits = {k: float(v["max_mb"]) for k, v in COURT_PRESETS.items()}
 
@@ -1482,6 +1600,7 @@ def compute_compliance_report(
         "rotated_suspect_pages": rotated_suspect[:25],
         "has_index": has_index,
         "has_verification_cue": has_verification_cue,
+        "missing_enclosures": missing_enclosures,
         "ocr_engine_available": bool(ocr_st.get("available")),
         "ocr_engine_message": str(ocr_st.get("message") or ""),
     }
@@ -1852,9 +1971,14 @@ def _sort_groups(
                     f"{g.group_key} {g.title}\n" + (g.pages[0].text[:800] if g.pages else ""),
                     limit_chars=1200,
                 ) - common_tokens
-                # Negative guard: if this group carries an explicit rare ID belonging to an Index row
+                # Negative guard: if a non-pleading group carries an explicit rare ID belonging to an Index row
                 # (e.g. blocked only by conflict), never steal it onto a different unrelated row!
-                conflicting_id = bool(g_rare_ids and g_rare_ids.intersection(all_index_rare_ids))
+                # MAIN_PLEADING naturally cites annexure IDs in facts/enclosures, so never block it here.
+                conflicting_id = bool(
+                    g.role != "MAIN_PLEADING"
+                    and g_rare_ids
+                    and g_rare_ids.intersection(all_index_rare_ids)
+                )
                 best_sc = 0.0
                 best_r_idx = None
                 for r_idx, row in enumerate(rows):
@@ -1933,14 +2057,14 @@ def _sort_groups(
                         buckets.append(gg)
 
                     buckets.sort(key=_sub_sort_key)
-                    # Strict internal multi-page order:
-                    #   (0) Form Details 1/2 -> 2/2 (never split apart!)
-                    #   (1) Action History
-                    #   (2) Status Report
-                    #   (3) Other portal pages
+                    # Strict internal multi-page order ONLY for multi-doc portal clusters (NEVER scramble
+                    # MAIN_PLEADING, Affidavit, Notice, Agreement, or non-portal multi-page docs!).
                     for b in buckets:
-                        if len(b.pages) > 1:
-                            b.pages = _order_pages_within_portal_group(b.pages)
+                        if len(b.pages) > 1 and b.role not in CORE_PLEADING_ROLES:
+                            if any(_detect_doc_subtype(p) == "portal_tracker" for p in b.pages):
+                                b.pages = _order_pages_within_portal_group(b.pages)
+                            elif all(_extract_page_fraction(p.text) is not None for p in b.pages):
+                                b.pages = sorted(b.pages, key=lambda p: ((_extract_page_fraction(p.text) or (99, 99))[0], p.source_page_index))
 
                     total_subs = len(buckets)
                     slip_counter = 0
@@ -2134,6 +2258,12 @@ def analyze_legal_bundle(
     case_checklist = check_bundle_against_profile(active_profile_id, groups_meta_for_check, all_text_blob)
 
     all_warnings = dup_warnings + sort_warnings
+    for me in (compliance.get("missing_enclosures") or []):
+        all_warnings.append({
+            "code": "MISSING_ENCLOSURE",
+            "severity": "warning",
+            "message": f"Enclosure mentioned in pleading looks missing: {me['label']}",
+        })
     duplicate_pages = [
         {
             "page_uid": p.page_uid,
@@ -2240,9 +2370,10 @@ def _insert_link_text(
 
 def _order_pages_within_portal_group(pages: List[ExtractedPage]) -> List[ExtractedPage]:
     """
-    Sort multi-page portal documents strictly by:
-      1. Sub-document type: Form Details (0) -> Action History (1) -> Status Report (2) -> Other (3)
-      2. Continuation page footer fraction (1/2 immediately followed by 2/2, never split apart!)
+    Sort multi-page portal documents ONLY when the cluster contains portal sub-docs
+    (portal_tracker / rti_form / action_history / status_report).
+    Non-portal multi-page documents (MAIN_PLEADING, Affidavit, Notice, Agreement, etc.)
+    STRICTLY preserve original page order unless every page carries an explicit 1/N fraction!
     """
     def _subdoc_rank(text: str) -> Optional[int]:
         head = (text or "")[:360].lower()
@@ -2259,6 +2390,16 @@ def _order_pages_within_portal_group(pages: List[ExtractedPage]) -> List[Extract
         )):
             return 2
         return None
+
+    has_portal_subdoc = any(
+        (_detect_doc_subtype(pg) == "portal_tracker" or _subdoc_rank(pg.text) is not None)
+        for pg in pages
+    )
+    if not has_portal_subdoc:
+        # Strictly preserve original order (or explicit 1/N fractions if present on every page)
+        if pages and all(_extract_page_fraction(pg.text) is not None for pg in pages):
+            return sorted(pages, key=lambda pg: ((_extract_page_fraction(pg.text) or (99, 99))[0], pg.source_page_index))
+        return sorted(pages, key=lambda pg: (pg.file_id, pg.source_page_index))
 
     # First pass: determine each page's subdoc rank, inheriting rank across continuation pages (e.g. 2/2)
     items: List[Tuple[int, str, int, int, ExtractedPage]] = []
@@ -2299,51 +2440,80 @@ def _render_index_pdf_doc(
     index_place: str = "Delhi",
 ) -> Tuple[fitz.Document, List[Dict[str, Any]]]:
     """
-    Generate a clean, unbranded A4 Court INDEX PDF (1 or more pages if long)
-    with columns: S.No. | Particulars / Document | Annexure | Page No.
-    Returns (doc, link_specs) where each link_spec maps a cell rect on an index
-    page (0-based) to a target_page_1based via fitz.LINK_GOTO.
+    Generate a clean, unbranded A4 Court INDEX PDF dynamically scaling typography
+    (9.5 -> 8.8 -> 8.0 -> 7.4 pt) so up to ~14-16 rows fit cleanly on ONE single A4 page,
+    with every S.No. entry contained inside one single bordered row (zero orphan splits).
     """
     doc = fitz.open()
     link_specs: List[Dict[str, Any]] = []
-    ml, mr, mt, mb = 50.0, 48.0, 50.0, 52.0
+    ml, mr, mt, mb = 42.0, 40.0, 42.0, 40.0
     table_w = A4_WIDTH_PT - ml - mr
-    col_w = [44.0, table_w - 44.0 - 94.0 - 76.0, 94.0, 76.0]
+    col_w = [36.0, table_w - 36.0 - 94.0 - 58.0, 94.0, 58.0]
     col_x = [ml, ml + col_w[0], ml + col_w[0] + col_w[1], ml + col_w[0] + col_w[1] + col_w[2]]
     headers = ["S.No.", "PARTICULARS / DOCUMENT", "ANNEXURE", "PAGE NO."]
 
+    heading = f"BEFORE THE HON'BLE {court_name.upper()}" if court_name else "BEFORE THE HON'BLE COURT / TRIBUNAL"
+    hh = estimate_block_height(heading, table_w, fontsize=12.0, line_height=1.22) + 2
+    ch = estimate_block_height(case_title, table_w, fontsize=10.5, line_height=1.20) + 2 if case_title else 0.0
+    header_block_h = hh + 3.0 + (ch + 4.0 if case_title else 0.0) + 24.0
+    hdr_row_h = 22.0
+
+    # Dynamic single-page auto-fit ladder: (fs_part, fs_meta, line_height, pad_y, min_row_h, sig_reserve)
+    style_ladder = [
+        (9.5, 9.0, 1.24, 5.0, 22.0, 52.0),
+        (8.8, 8.3, 1.20, 4.0, 19.0, 46.0),
+        (8.0, 7.6, 1.18, 3.0, 16.5, 42.0),
+        (7.4, 7.0, 1.15, 2.5, 14.5, 38.0),
+    ]
+    chosen_style = style_ladder[-1]
+    avail_for_rows = A4_HEIGHT_PT - mt - mb - header_block_h - hdr_row_h
+    for tier in style_ladder:
+        fs_p, _, lh_p, pad_y, min_h, sig_res = tier
+        est_sum = sum(
+            max(
+                min_h,
+                estimate_block_height(
+                    " ".join(str(r.get("particulars") or "").split()).strip(),
+                    col_w[1] - 12.0,
+                    fontsize=fs_p,
+                    line_height=lh_p,
+                ) + pad_y * 2,
+            )
+            for r in rows
+        )
+        if est_sum + sig_res <= avail_for_rows:
+            chosen_style = tier
+            break
+
+    fs_part, fs_meta, lh_part, pad_y, min_row_h, sig_reserve = chosen_style
+
     def _draw_table_header(pg: fitz.Page, y_top: float) -> float:
-        hdr_h = 26.0
-        pg.draw_rect(fitz.Rect(ml, y_top, ml + table_w, y_top + hdr_h), color=(0, 0, 0), fill=(0.94, 0.94, 0.94), width=0.8)
+        pg.draw_rect(fitz.Rect(ml, y_top, ml + table_w, y_top + hdr_row_h), color=(0, 0, 0), fill=(0.94, 0.94, 0.94), width=0.8)
         for ci, label in enumerate(headers):
             if ci > 0:
-                pg.draw_line((col_x[ci], y_top), (col_x[ci], y_top + hdr_h), color=(0, 0, 0), width=0.7)
+                pg.draw_line((col_x[ci], y_top), (col_x[ci], y_top + hdr_row_h), color=(0, 0, 0), width=0.7)
             align = "left" if ci == 1 else "center"
             pad = 6.0 if ci == 1 else 2.0
-            insert_rich_text(pg, fitz.Rect(col_x[ci] + pad, y_top + 6, col_x[ci] + col_w[ci] - pad, y_top + hdr_h), label, fontsize=10.0, bold=True, align=align)
-        return y_top + hdr_h
+            insert_rich_text(pg, fitz.Rect(col_x[ci] + pad, y_top + 5, col_x[ci] + col_w[ci] - pad, y_top + hdr_row_h), label, fontsize=min(9.5, fs_meta + 0.5), bold=True, align=align)
+        return y_top + hdr_row_h
 
     page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
     page_idx = 0
     y = mt
 
-    heading = f"BEFORE THE HON'BLE {court_name.upper()}" if court_name else "BEFORE THE HON'BLE COURT / TRIBUNAL"
-    hh = estimate_block_height(heading, table_w, fontsize=12.5, line_height=1.25) + 2
-    insert_rich_text(page, fitz.Rect(ml, y, ml + table_w, y + hh), heading, fontsize=12.5, bold=True, align="center", line_height=1.25)
-    y += hh + 4
+    insert_rich_text(page, fitz.Rect(ml, y, ml + table_w, y + hh), heading, fontsize=12.0, bold=True, align="center", line_height=1.22)
+    y += hh + 3.0
 
     if case_title:
-        ch = estimate_block_height(case_title, table_w, fontsize=11.0, line_height=1.25) + 2
-        insert_rich_text(page, fitz.Rect(ml, y, ml + table_w, y + ch), case_title, fontsize=11.0, bold=True, align="center", line_height=1.25)
-        y += ch + 6
+        insert_rich_text(page, fitz.Rect(ml, y, ml + table_w, y + ch), case_title, fontsize=10.5, bold=True, align="center", line_height=1.20)
+        y += ch + 4.0
 
-    insert_rich_text(page, fitz.Rect(ml, y, ml + table_w, y + 22), "INDEX", fontsize=13.5, bold=True, align="center")
-    page.draw_line((A4_WIDTH_PT / 2 - 24, y + 18), (A4_WIDTH_PT / 2 + 24, y + 18), color=(0, 0, 0), width=1.0)
-    y += 28
+    insert_rich_text(page, fitz.Rect(ml, y, ml + table_w, y + 19), "INDEX", fontsize=12.5, bold=True, align="center")
+    page.draw_line((A4_WIDTH_PT / 2 - 22, y + 16), (A4_WIDTH_PT / 2 + 22, y + 16), color=(0, 0, 0), width=0.9)
+    y += 24.0
 
     y = _draw_table_header(page, y)
 
-    sig_reserve = 78.0
     for r in rows:
         part_txt = " ".join(str(r.get("particulars") or "").split()).strip()
         annex_txt = " ".join(str(r.get("annexure") or "").split()).strip()
@@ -2351,25 +2521,28 @@ def _render_index_pdf_doc(
         target_p1 = r.get("target_page_1based")
         clickable = isinstance(target_p1, int) and target_p1 >= 1
 
-        row_h = max(26.0, estimate_block_height(part_txt, col_w[1] - 18.0, fontsize=9.8, line_height=1.34) + 14.0)
+        row_h = max(
+            min_row_h,
+            estimate_block_height(part_txt, col_w[1] - 12.0, fontsize=fs_part, line_height=lh_part) + pad_y * 2,
+        )
         if y + row_h > A4_HEIGHT_PT - mb - sig_reserve:
             page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
             page_idx += 1
             y = _draw_table_header(page, mt)
 
-        page.draw_rect(fitz.Rect(ml, y, ml + table_w, y + row_h), color=(0, 0, 0), width=0.65)
+        page.draw_rect(fitz.Rect(ml, y, ml + table_w, y + row_h), color=(0, 0, 0), width=0.6)
         for ci in range(1, 4):
-            page.draw_line((col_x[ci], y), (col_x[ci], y + row_h), color=(0, 0, 0), width=0.55)
+            page.draw_line((col_x[ci], y), (col_x[ci], y + row_h), color=(0, 0, 0), width=0.5)
 
-        r_sno = fitz.Rect(col_x[0] + 2, y + 6, col_x[0] + col_w[0] - 2, y + row_h - 3)
-        r_part = fitz.Rect(col_x[1] + 6, y + 6, col_x[1] + col_w[1] - 6, y + row_h - 3)
-        r_annex = fitz.Rect(col_x[2] + 2, y + 6, col_x[2] + col_w[2] - 2, y + row_h - 3)
-        r_page = fitz.Rect(col_x[3] + 2, y + 6, col_x[3] + col_w[3] - 2, y + row_h - 3)
+        r_sno = fitz.Rect(col_x[0] + 2, y + pad_y, col_x[0] + col_w[0] - 2, y + row_h - 1.5)
+        r_part = fitz.Rect(col_x[1] + 6, y + pad_y, col_x[1] + col_w[1] - 6, y + row_h - 1.5)
+        r_annex = fitz.Rect(col_x[2] + 2, y + pad_y, col_x[2] + col_w[2] - 2, y + row_h - 1.5)
+        r_page = fitz.Rect(col_x[3] + 2, y + pad_y, col_x[3] + col_w[3] - 2, y + row_h - 1.5)
 
-        insert_rich_text(page, r_sno, str(r.get("s_no", "") or "—"), fontsize=9.5, align="center")
-        _insert_link_text(page, r_part, part_txt, fontsize=9.8, align="left", is_link=clickable, line_height=1.32)
-        _insert_link_text(page, r_annex, annex_txt or "—", fontsize=9.0, align="center", is_link=bool(clickable and annex_txt))
-        _insert_link_text(page, r_page, page_txt, fontsize=9.5, bold=True, align="center", is_link=clickable)
+        insert_rich_text(page, r_sno, str(r.get("s_no", "") or "—"), fontsize=fs_meta, align="center", line_height=lh_part)
+        _insert_link_text(page, r_part, part_txt, fontsize=fs_part, align="left", is_link=clickable, line_height=lh_part)
+        _insert_link_text(page, r_annex, annex_txt or "—", fontsize=max(6.8, fs_meta - 0.3), align="center", is_link=bool(clickable and annex_txt), line_height=lh_part)
+        _insert_link_text(page, r_page, page_txt, fontsize=fs_meta, bold=True, align="center", is_link=clickable, line_height=lh_part)
 
         if clickable:
             link_specs.append({"index_page": page_idx, "rect": fitz.Rect(col_x[1] + 2, y + 1, col_x[1] + col_w[1] - 2, y + row_h - 1), "target_page_1based": target_p1, "cell": "particulars"})
@@ -2380,8 +2553,8 @@ def _render_index_pdf_doc(
         y += row_h
 
     # Signature footer block at bottom of last Index page
-    sig_y = max(y + 34.0, A4_HEIGHT_PT - mb - 48.0)
-    if sig_y > A4_HEIGHT_PT - mb - 24.0:
+    sig_y = max(y + 18.0, A4_HEIGHT_PT - mb - 34.0)
+    if sig_y > A4_HEIGHT_PT - mb - 18.0:
         page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
         sig_y = mt + 20.0
     if fill_place_date:
@@ -2390,8 +2563,8 @@ def _render_index_pdf_doc(
         footer_left = f"Place: {clean_place}\nDate: {today_str}"
     else:
         footer_left = "Place:\nDate:"
-    insert_rich_text(page, fitz.Rect(ml, sig_y, ml + 220, sig_y + 36), footer_left, fontsize=10.5, align="left", line_height=1.45)
-    insert_rich_text(page, fitz.Rect(ml + table_w - 230, sig_y, ml + table_w, sig_y + 36), "Advocate / Petitioner\n(Signature)", fontsize=10.5, bold=True, align="right", line_height=1.45)
+    insert_rich_text(page, fitz.Rect(ml, sig_y, ml + 220, sig_y + 34), footer_left, fontsize=9.8, align="left", line_height=1.35)
+    insert_rich_text(page, fitz.Rect(ml + table_w - 230, sig_y, ml + table_w, sig_y + 34), "Advocate / Petitioner\n(Signature)", fontsize=9.8, bold=True, align="right", line_height=1.35)
     return doc, link_specs
 
 
@@ -2537,18 +2710,31 @@ def _stamp_true_copy_mark(page: fitz.Page, style: str = "corner") -> None:
                 overlay=True,
             )
         return
-    # Default: crisp subtle bottom-right corner stamp
+    # Default: crisp opaque white pill box at bottom-right shifted ABOVE any footer URL / text
     label = "TRUE COPY"
-    fs = 7.8
+    fs = 7.6
     fontname = "hebo"
     tw = fitz.get_text_length(label, fontname=fontname, fontsize=fs)
-    pad_x, box_h = 5.5, 13.5
+    pad_x, box_h = 6.0, 14.0
     x1 = w - 16.0
     x0 = max(16.0, x1 - tw - pad_x * 2)
-    y0 = max(24.0, h - 28.0)
+    y0 = max(44.0, h - 28.0)
+    try:
+        # Lift stamp above any footer URLs / table text in bottom-right corner
+        rot_mat = page.rotation_matrix
+        collision_top = y0
+        for blk in page.get_text("blocks"):
+            vr = fitz.Rect(blk[:4]) * rot_mat
+            # Lift above ANY footer URL / line in the bottom strip (not only narrow corner x0..x1)
+            if vr.y1 >= h - 54.0 and vr.y0 <= y0 + box_h + 2 and vr.x1 >= w * 0.25:
+                collision_top = min(collision_top, vr.y0 - box_h - 4.0)
+        if collision_top < y0:
+            y0 = max(48.0, collision_top)
+    except Exception:
+        pass
     rect = fitz.Rect(x0, y0, x1, y0 + box_h)
-    _visual_draw_rect(page, rect, color=(0.24, 0.28, 0.34), fill=(1, 1, 1), width=0.6)
-    _visual_insert_text(page, x0 + pad_x, y0 + 9.4, label, fontsize=fs, fontname=fontname, color=(0.24, 0.28, 0.34))
+    _visual_draw_rect(page, rect, color=(0.20, 0.24, 0.32), fill=(1, 1, 1), fill_opacity=0.92, width=0.65, radius=0.22)
+    _visual_insert_text(page, x0 + pad_x, y0 + 9.8, label, fontsize=fs, fontname=fontname, color=(0.20, 0.24, 0.32))
 
 
 def _stamp_case_header(page: fitz.Page, case_header: str) -> None:
@@ -2568,22 +2754,22 @@ def _stamp_case_header(page: fitz.Page, case_header: str) -> None:
 
 
 def _stamp_annexure_badge(page: fitz.Page, label: str) -> None:
-    """Stamp ANNEXURE P-1 / R-1 / D-1 cleanly at VISUAL top-right BELOW page number (all rotations)."""
+    """Stamp ANNEXURE P-1 / R-1 / D-1 cleanly at VISUAL top-right well below y=13.5 page number (all rotations)."""
     clean = " ".join(str(label or "").upper().split()).strip()[:28]
     if not clean:
         return
     if not clean.startswith("ANNEXURE"):
         clean = f"ANNEXURE {clean}"
-    fs = 8.5
+    fs = 8.4
     fontname = "hebo"
     tw = fitz.get_text_length(clean, fontname=fontname, fontsize=fs)
-    pad_x, box_h = 6.0, 15.0
+    pad_x, box_h = 6.0, 14.5
     x1 = page.rect.width - 14.0
     x0 = max(14.0, x1 - tw - pad_x * 2)
-    y0 = 20.0  # Strictly below y=13.5 page number baseline
+    y0 = 22.0  # Clean gap below y=13.5 page number baseline (text baseline at y=32.2, inside y<=45)
     rect = fitz.Rect(x0, y0, x1, y0 + box_h)
-    _visual_draw_rect(page, rect, color=(0.12, 0.16, 0.24), fill=(1, 1, 1), width=0.75)
-    _visual_insert_text(page, x0 + pad_x, y0 + 10.6, clean, fontsize=fs, fontname=fontname, color=(0.12, 0.16, 0.24))
+    _visual_draw_rect(page, rect, color=(0.12, 0.16, 0.24), fill=(1, 1, 1), fill_opacity=0.92, width=0.75)
+    _visual_insert_text(page, x0 + pad_x, y0 + 10.2, clean, fontsize=fs, fontname=fontname, color=(0.12, 0.16, 0.24))
 
 
 def _apply_ocr_text_layer_if_available(
@@ -2863,12 +3049,12 @@ def _build_canonical_manifest(
             b_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
             is_core = g.role in CORE_PLEADING_ROLES
             annex_code = group_annex_code.get(g.group_id, "")
-            # Reference annexure column keeps uploaded Index text even for a core row,
-            # while stamp_code stays EMPTY for all Core Pleadings so they are NEVER stamped!
-            index_annex_col = annex_code or (_canonical_annexure_code(g.index_annexure) if g.index_annexure else "")
+            # Core Pleadings (e.g. AUTHORIZATION / Letter of Authorization) are NEVER stamped as Annexures,
+            # so keep their Index ANNEXURE column blank ('—') in strict 1:1 sync with on-page stamps!
             stamp_code = "" if is_core else annex_code
+            index_annex_col = "" if is_core else (stamp_code or (_canonical_annexure_code(g.index_annexure) if g.index_annexure else ""))
             raw_title = " ".join((g.index_particulars or g.title).split()).strip()
-            clean_title = _strip_annexure_mentions(raw_title, index_annex_col)
+            clean_title = _strip_annexure_mentions(raw_title, index_annex_col or g.index_annexure)
             display_title = f"{stamp_code}: {clean_title}" if stamp_code else clean_title
             s_no_disp = g.index_raw_prefix.rstrip(".") if g.index_has_numbering else ""
             if g.index_has_numbering and g.index_raw_prefix:

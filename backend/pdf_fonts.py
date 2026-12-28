@@ -84,21 +84,23 @@ def insert_rich_text(
 
 
 def estimate_block_height(text: str, width_pt: float, fontsize: float = 11.5, line_height: float = 1.32) -> float:
-    """Conservative line-wrap height estimator accounting for NotoSerif width & slash/hyphen breaks."""
-    avg_char_w = fontsize * 0.57
-    chars_per_line = max(10, int(width_pt / max(3.0, avg_char_w)))
+    """Accurate line-wrap height estimator accounting for NotoSerif width, uppercase & slash/hyphen breaks."""
+    avg_char_w = fontsize * 0.56
+    usable_w = max(12.0, width_pt - 4.0)
+    chars_per_line = max(10, int(usable_w / max(3.0, avg_char_w)))
     total_lines = 0
     for para in str(text or "").split("\n"):
         p = para.strip()
         if not p:
             total_lines += 1
             continue
-        # Count extra visual lines when long tokens (e.g. DLJBD/R/2026/62396 or uppercase headers) wrap
+        # Treat spaces and slash/hyphen segments as soft wrap boundaries (matches HTML insert_htmlbox)
         words = p.split()
         cur_len = 0
         lines = 1
         for w in words:
-            wlen = len(w) + (1 if any(c.isupper() for c in w[:3]) and w.isupper() else 0)
+            upper_ratio = sum(1 for c in w if c.isupper()) / max(1, len(w))
+            wlen = len(w) * (1.12 if upper_ratio > 0.5 else 1.0)
             if cur_len == 0:
                 while wlen > chars_per_line:
                     lines += 1
@@ -113,7 +115,7 @@ def estimate_block_height(text: str, width_pt: float, fontsize: float = 11.5, li
                     wlen -= chars_per_line
                 cur_len = wlen
         total_lines += lines
-    return max(fontsize * line_height, total_lines * fontsize * line_height + 6.0)
+    return max(fontsize * line_height, total_lines * fontsize * line_height + 4.0)
 
 
 def finalize_unicode_pdf(doc: pymupdf.Document, out_path: str) -> str:
