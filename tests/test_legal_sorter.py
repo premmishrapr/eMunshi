@@ -385,8 +385,10 @@ def test_spaced_digit_id_grouping() -> None:
         ], use_ai=False)
         assert report["mode"] == "index_first"
         annex_e = [it for it in report["items"] if "Annexure E" in (it.get("annexure_label") or "")]
-        assert len(annex_e) == 1, f"Expected Annexure E group, got {report['items']}"
-        assert annex_e[0]["kept_pages"] == 2, f"Expected spaced-digit slip merged into Annexure E (2 pages), got {annex_e[0]}"
+        # Distinct formats (Portal Tracker vs Endorsement Slip) stay SEPARATE Annexures right in Annexure E's slot!
+        assert len(annex_e) == 2, f"Expected 2 separate Annexure E items (tracker + endorsement slip), got {report['items']}"
+        assert sum(it["kept_pages"] for it in annex_e) == 2
+        assert any("handwritten_slip.pdf" in it["source_names"] for it in annex_e)
         assert not any(it.get("is_extra") for it in report["items"]), f"Slip should not fall to extra: {report['items']}"
     print("SPACED_DIGIT_ID_GROUPING_OK")
 
@@ -616,6 +618,113 @@ def test_advocate_pleading_vs_annexure_and_manifest_sync() -> None:
     print("ADVOCATE_CLASSIFICATION_AND_MANIFEST_SYNC_OK")
 
 
+def test_distinct_annexure_splitting_and_auth_reorder() -> None:
+    """
+    Regression test for real 22-page filing bugs:
+      1. Official ATR Letter and Handwritten JE/EE endorsement slips sharing a Complaint ID
+         MUST become separate Annexures with their own stamps, Index rows & Bookmarks.
+      2. Letter of Authorization uploaded at the very end moves to S.No. 2 & is never marked Missing.
+      3. Wrapped Index text line like '(NE)-II ATR Letter (dated 14/10/2026)' folds into parent row.
+    """
+    from backend.legal_sorter import parse_index_rows
+
+    parsed = parse_index_rows(
+        "INDEX\n"
+        "1. Formal Complaint\n"
+        "2. Letter of Authorization signed by Applicant | Annexure A\n"
+        "3. CM Jan Sunwai Grievance No. 40094260013199 Tracker & ZRO\n"
+        "(NE)-II ATR Letter (dated 14/10/2026) | Annexure D\n"
+    )
+    assert len(parsed) == 3, f"Wrapped line created phantom blank-S.No. row: {parsed}"
+    assert "(NE)-II ATR Letter" in parsed[2]["particulars"] and parsed[2]["s_no"] == "3"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Build shuffled single merged PDF: Tracker1, ATR Letter, Tracker2, Slip1 (scan), Slip2 (scan),
+        # Complaint, Index, Letter of Authorization at the VERY END!
+        slip1_pdf = _make_scan_pdf(os.path.join(tmp, "slip1.pdf"), "JE ENDORSEMENT 15/10/2026")
+        # Build a visually DISTINCT second handwritten slip (so dhash rightly treats it as separate evidence, not a dup!)
+        s2_img = Image.new("RGB", (600, 840), (245, 245, 245))
+        s2_draw = ImageDraw.Draw(s2_img)
+        s2_draw.rectangle([40, 40, 560, 260], outline=(10, 10, 10), width=4)
+        s2_draw.rectangle([90, 340, 500, 720], fill=(40, 40, 40))
+        s2_draw.text((80, 100), "EE ENDORSEMENT 16/10/2026", fill=(0, 0, 0))
+        slip2_pdf = os.path.join(tmp, "slip2.pdf")
+        s2_doc = fitz.open()
+        s2_pg = s2_doc.new_page(width=595.28, height=841.89)
+        s2_buf = io.BytesIO()
+        s2_img.save(s2_buf, format="JPEG", quality=85)
+        s2_pg.insert_image(fitz.Rect(20, 20, 575, 820), stream=s2_buf.getvalue())
+        s2_doc.save(slip2_pdf)
+        s2_doc.close()
+        d_s1, d_s2 = fitz.open(slip1_pdf), fitz.open(slip2_pdf)
+
+        bundle = fitz.open()
+        for txt in [
+            "Complaint Code : 40094260013199\nStatus: Forwarded\nhttps://example.gov.in/ComplaintTracker\n1/2",
+            "it is sent to the higher authority for review.\nhttps://example.gov.in/ComplaintTracker\n2/2",
+            "GOVT OF NCT OF DELHI\nOFFICE OF THE EXECUTIVE ENGINEER\nNO. DEPT/ATR/2026/101\nDt.-14-10-2026\nAction Taken Report for Grievance 40094260013199",
+            "Complaint Code : 40094260013388\nStatus: Under inspection\n1/2",
+            "it is forwarded to field JE.\n2/2",
+        ]:
+            pg = bundle.new_page(width=595.28, height=841.89)
+            pg.insert_textbox(fitz.Rect(50, 60, 545, 780), txt, fontsize=11, fontname="tiro")
+        bundle.insert_pdf(d_s1)
+        bundle.insert_pdf(d_s2)
+        d_s1.close()
+        d_s2.close()
+        for txt in [
+            "BEFORE THE HON'BLE PUBLIC GRIEVANCES COMMISSION\nFORMAL COMPLAINT\nPrayer: Direct water connection.",
+            "INDEX\nS.No. | Particulars | Annexure | Page No.\n"
+            "1. Formal Complaint\n"
+            "2. Letter of Authorization signed by Applicant | Annexure A\n"
+            "3. Grievance No. 40094260013199 Tracker & Official ATR Letter | Annexure D\n"
+            "4. Grievance No. 40094260013388 Tracker & Handwritten Slips | Annexure E\n",
+            "LETTER OF AUTHORIZATION\nI, Applicant Name, hereby authorize my son to appear before the Commission.",
+        ]:
+            pg = bundle.new_page(width=595.28, height=841.89)
+            pg.insert_textbox(fitz.Rect(50, 60, 545, 780), txt, fontsize=11, fontname="tiro")
+        bundle_path = os.path.join(tmp, "bundle.pdf")
+        bundle.save(bundle_path)
+        bundle.close()
+
+        rep = analyze_legal_bundle([{"filename": "bundle.pdf", "path": bundle_path}], use_ai=False, annexure_style="P")
+        assert len(rep["missing_items"]) == 0, f"Letter of Authorization was wrongly marked Missing: {rep['missing_items']}"
+        assert rep["items"][0]["role"] == "INDEX"
+        assert rep["items"][1]["role"] == "MAIN_PLEADING"
+        assert rep["items"][2]["role"] == "AUTHORIZATION", f"Authorization did not move to S.No. 2: {rep['items']}"
+
+        out_pdf = os.path.join(tmp, "out_split.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            missing_items=rep["missing_items"], skip_duplicates=True,
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+        )
+        # Expect: Index + Formal Complaint + Authorization + Tracker1 + ATR Letter + Tracker2 + Slip1 + Slip2 = 8 rows total (5 Annexures!)
+        annex_items = [m for m in meta["manifest_items"] if m["is_annexure"]]
+        assert len(annex_items) == 5, f"Expected 5 separate Annexures (T1, ATR, T2, Slip1, Slip2), got {annex_items}"
+        assert [a["annexure_code"] for a in annex_items] == [
+            "ANNEXURE P-1", "ANNEXURE P-2", "ANNEXURE P-3", "ANNEXURE P-4", "ANNEXURE P-5",
+        ]
+        doc = fitz.open(out_pdf)
+        try:
+            toc = doc.get_toc()
+            assert toc[2][1].startswith("2. ") and "Authorization" in toc[2][1] and toc[2][2] == 3
+            for a in annex_items:
+                top_right = doc[a["stamp_page_idx0"]].get_text(
+                    "text", clip=fitz.Rect(doc[a["stamp_page_idx0"]].rect.width - 180, 0, doc[a["stamp_page_idx0"]].rect.width, 45)
+                )
+                assert a["annexure_code"] in top_right, f"Missing stamp {a['annexure_code']} on page {a['stamp_page_idx0'] + 1}"
+            # Authorization page (phys p.3) must NOT be stamped
+            auth_tr = doc[2].get_text("text", clip=fitz.Rect(doc[2].rect.width - 180, 0, doc[2].rect.width, 45))
+            assert "ANNEXURE" not in auth_tr.upper()
+        finally:
+            doc.close()
+
+    print("DISTINCT_ANNEXURE_SPLITTING_AND_AUTH_REORDER_OK")
+
+
 if __name__ == "__main__":
     test_mode_b_auto_index_links_and_toc_sync()
     test_mode_a_numbered_index_strict_toc_and_links()
@@ -624,4 +733,5 @@ if __name__ == "__main__":
     test_spaced_digit_id_grouping()
     test_six_efiling_features()
     test_advocate_pleading_vs_annexure_and_manifest_sync()
+    test_distinct_annexure_splitting_and_auth_reorder()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")

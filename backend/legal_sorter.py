@@ -213,7 +213,7 @@ class DocumentGroup:
     source_names: List[str] = field(default_factory=list)
     detected_ids: List[str] = field(default_factory=list)
     matched_index_row: Optional[int] = None
-    index_row_order: Optional[int] = None
+    index_row_order: Optional[float] = None
     index_raw_prefix: str = ""
     index_particulars: str = ""
     index_annexure: str = ""
@@ -767,22 +767,82 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
     return "MISC_UNCLASSIFIED", 0.45
 
 
+def _detect_doc_subtype(pg: ExtractedPage) -> str:
+    """
+    Distinguish document layout/format so distinct evidence documents sharing a
+    Complaint/Grievance/ARN number are NEVER merged into one Annexure.
+    Never mislabel running pleading paragraphs ("4. That on ... Grievance No.") as portal trackers!
+    """
+    if pg.is_scanned:
+        return "scanned_slip"
+    raw = pg.text or ""
+    head = raw[:450].lower()
+    first_line = next((ln.strip().lower() for ln in raw.splitlines() if ln.strip()), "")
+    is_numbered_para = bool(re.match(r"^(?:\d{1,2}\.|\([a-z0-9]{1,3}\)|that\s+)", first_line))
+    if not is_numbered_para:
+        if any(k in head for k in (
+            "complaint code", "complainttracker", "grievance portal", "action history of",
+            "online rti", "rti online", "details of application status", "track application status",
+            "date/time:", "view action history", "print rti application",
+        )) or re.match(r"^\s*grievance\s+(?:no|code|id)\b", first_line):
+            return "portal_tracker"
+        # Do NOT tag a Main Pleading ("To, / The Hon'ble...") as an official_letter attachment
+        is_pleading_start = bool(re.match(r"^\s*(?:to\s*,|before\s+the\s+hon'?ble|in\s+the\s+(?:court|high\s+court|supreme\s+court))", head))
+        if not is_pleading_start and re.search(
+            r"\b(?:office\s+of\s+the|govt\.?\s+of|government\s+of|ministry\s+of|"
+            r"department\s+of|directorate|memo\s+no\.?|/atr/|action\s+taken\s+report|"
+            r"letter\s+no\.?|dt\.\s*\-?\s*\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4})\b",
+            head,
+        ):
+            return "official_letter"
+        if any(k in head[:220] for k in ("measure", "distance", "site plan")):
+            return "map_diagram"
+    return "generic"
+
+
+def _extract_page_fraction(text: str) -> Optional[Tuple[int, int]]:
+    """Detect explicit page continuation markers like '1/2', '2/2', 'Page 1 of 3'."""
+    tail = (text or "")[-220:]
+    m = re.search(r"\b(?:page\s*)?(\d{1,2})\s*(?:/|of)\s*(\d{1,2})\b", tail, re.I)
+    if not m:
+        return None
+    cur, tot = int(m.group(1)), int(m.group(2))
+    if 1 <= cur <= tot <= 40:
+        return cur, tot
+    return None
+
+
 def _is_continuation_page(pg: ExtractedPage, prev_pg: ExtractedPage) -> bool:
-    """Detect pages that continue the preceding document mid-sentence or as scanned slip pages."""
-    if pg.is_scanned and not prev_pg.is_scanned and not is_index_page(pg.text, pg.source_name):
-        # Scanned attachment/endorsement immediately following a digital portal/tracker page
-        if prev_pg.role_hint if hasattr(prev_pg, "role_hint") else True:
-            if not _PORTAL_HEADER_RE.match((pg.text or "")[:120]):
-                return True
+    """
+    Strictly allow multi-page continuations of the EXACT same document (e.g. 1/2 -> 2/2
+    portal printout or mid-sentence digital continuation). NEVER glue scanned/handwritten
+    slips or official letterhead letters onto a different preceding document!
+    """
+    if pg.is_scanned or prev_pg.is_scanned:
+        return False
+    prev_sub = _detect_doc_subtype(prev_pg)
+    curr_sub = _detect_doc_subtype(pg)
+
+    # Explicit sequential page fraction check (e.g. 1/2 followed by 2/2 of the same printout)
+    prev_frac = _extract_page_fraction(prev_pg.text)
+    curr_frac = _extract_page_fraction(pg.text)
+    if prev_frac and curr_frac and curr_frac[1] == prev_frac[1] and curr_frac[0] == prev_frac[0] + 1:
+        # Still guard against unrelated letterhead jumping in
+        if curr_sub == prev_sub or curr_sub == "generic":
+            return True
+
     first_nonempty = next((ln.strip() for ln in (pg.text or "").splitlines() if ln.strip()), "")
     if not first_nonempty:
         return False
-    # Starts lowercase (e.g. "of the UGR", "complainant,", "it is sent to") or list sub-clause "(d)", "5. Please..."
+    # Never glue a distinctly different document format/letterhead onto the previous doc
+    if curr_sub != prev_sub and curr_sub != "generic":
+        return False
+    # Mid-sentence continuation ("of the UGR", "complainant,", "it is sent to") or sub-clause "(d)", "5. Please..."
     if first_nonempty[0].islower():
         return True
     if re.match(r"^\([a-z0-9]{1,3}\)\s+", first_nonempty):
         return True
-    if re.match(r"^\d{1,2}\.\s+[A-Z]", first_nonempty) and len(prev_pg.text or "") > 400:
+    if re.match(r"^\d{1,2}\.\s*(?:$|[A-Z])", first_nonempty) and len(prev_pg.text or "") > 400 and (curr_sub == prev_sub or curr_sub == "generic"):
         return True
     return False
 
@@ -792,8 +852,9 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
     Keep pages of the same document together while universally splitting distinct
     documents inside a single merged PDF:
       - Always isolates any INDEX page as its own standalone INDEX group.
-      - Never splits mid-sentence continuation pages (lowercase / (d) / scanned slips).
-      - Splits on fresh letterhead/portal headers, heading-anchored role shifts, or new header IDs.
+      - Never glues scanned/handwritten slips to digital pages or to OTHER distinct slips.
+      - Splits on document format changes (portal tracker vs official letter vs map vs slip),
+        fresh letterhead/portal headers, heading-anchored role shifts, or new header IDs.
     """
     strong_split_roles = set(CORE_PLEADING_ROLES) - {"MAIN_PLEADING"}
     groups: List[DocumentGroup] = []
@@ -817,11 +878,19 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
         elif is_idx or cur_group.role == "INDEX":
             # FORCED standalone INDEX split even inside a single merged PDF!
             start_new = True
+        elif pg.is_scanned or cur_group.pages[-1].is_scanned:
+            # Every scanned / handwritten slip is its own separate Annexure (unless exact dup flagged by detect_duplicates)
+            start_new = True
         elif not _is_continuation_page(pg, cur_group.pages[-1]):
             top_lines = [ln.strip() for ln in (pg.text or "").splitlines() if ln.strip()][:2]
             first_line = top_lines[0] if top_lines else ""
             top_two = "\n".join(top_lines)
+            curr_sub = _detect_doc_subtype(pg)
+            prev_sub = _detect_doc_subtype(cur_group.pages[-1])
             if role in strong_split_roles and role != cur_group.role and conf >= 0.88:
+                start_new = True
+            elif curr_sub != prev_sub and not (curr_sub == "generic" and prev_sub == "generic"):
+                # Split when format changes (e.g. Portal Tracker vs Official ATR Letter vs Map)
                 start_new = True
             elif annex_lbl and cur_group.annexure_label and annex_lbl.lower() != cur_group.annexure_label.lower():
                 start_new = True
@@ -830,9 +899,6 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
                 start_new = True
             elif curr_header_tokens and prev_header_tokens and curr_header_tokens.isdisjoint(prev_header_tokens):
                 # Distinct primary record ID in header zone (e.g. Complaint 13199 vs 13388, RTI/R vs RTI/A)
-                start_new = True
-            elif not pg.is_scanned and cur_group.pages[-1].is_scanned:
-                # Digital page starting after a scanned endorsement/photo block
                 start_new = True
 
         if start_new:
@@ -883,14 +949,17 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
             if curr_header_tokens:
                 prev_header_tokens = prev_header_tokens | curr_header_tokens
 
-    # Merge separate ANNEXURE groups ONLY when multiple files share an identical strong document ID
-    # (Skip merging inside Mode A multi-doc PDFs where Index-matching cleanly groups by row!)
+    # Merge separate ANNEXURE groups ONLY in Mode B when they share an identical strong document ID
+    # AND have the exact same document format/subtype (NEVER merge Official Letter into Portal Tracker
+    # or merge distinct scanned handwritten slips together!).
     merged: List[DocumentGroup] = []
-    key_to_group: Dict[str, DocumentGroup] = {}
+    key_to_group: Dict[Tuple[str, str], DocumentGroup] = {}
     has_any_index = any(g.role == "INDEX" for g in groups)
     for g in groups:
-        if not has_any_index and g.role == "ANNEXURE" and g.group_key and not g.annexure_label:
-            existing = key_to_group.get(g.group_key)
+        sub = _detect_doc_subtype(g.pages[0]) if g.pages else "generic"
+        if not has_any_index and g.role == "ANNEXURE" and g.group_key and not g.annexure_label and sub != "scanned_slip":
+            mk = (g.group_key, sub)
+            existing = key_to_group.get(mk)
             if existing is not None:
                 existing.pages.extend(g.pages)
                 for sn in g.source_names:
@@ -899,7 +968,7 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
                 if not existing.date_iso and g.date_iso:
                     existing.date_iso, existing.date_display = g.date_iso, g.date_display
                 continue
-            key_to_group[g.group_key] = g
+            key_to_group[mk] = g
         merged.append(g)
     return merged
 
@@ -1487,11 +1556,24 @@ def parse_index_rows(index_text: str) -> List[Dict[str, Any]]:
         rest_clean = re.sub(r"\s*\|\s*", " ", rest).strip(" :-|,")
         if len(rest_clean) < 2:
             continue
+        # Wrapped continuation line in a borderless table (e.g. "(NE)-II ATR Letter (dated 14/10/2026)"):
+        # merge into previous row instead of emitting a broken blank-S.No. floating row!
+        if not has_numbering and rows and (
+            (rows[-1].get("has_numbering") and not rows[-1].get("annexure") and (
+                rest_clean[0] in "([" or rest_clean[0].islower() or re.search(r"\b(?:dated|atr|letter|report|endorsement|tracker)\b", rest_clean, re.I)
+            ))
+            or ("|" not in ln and (rest_clean[0] in "([" or rest_clean[0].islower()))
+        ):
+            prev = rows[-1]
+            prev["particulars"] = f"{prev['particulars']} {rest_clean}".strip()[:220]
+            if annex and not prev.get("annexure"):
+                prev["annexure"] = annex
+            continue
         rows.append({
             "s_no": s_no,
             "raw_prefix": raw_prefix,
             "has_numbering": has_numbering,
-            "particulars": rest_clean[:160],
+            "particulars": rest_clean[:220],
             "annexure": annex,
         })
 
@@ -1580,7 +1662,19 @@ def _match_score(
         score += 70.0
     elif row_is_request and grp_is_appeal:
         score -= 80.0
-    if "authorization" in part_l and group.role != "AUTHORIZATION":
+    row_is_auth = any(k in part_l for k in ("authorization", "authorisation", "authority letter", "vakalatnama", "power of attorney"))
+    group_is_auth = (
+        group.role == "AUTHORIZATION"
+        or "letter of authorization" in head_l
+        or "letter of authorisation" in head_l
+        or "authority letter" in head_l
+        or "vakalatnama" in head_l
+        or "power of attorney" in head_l
+        or "authorization" in (group.title or "").lower()
+    )
+    if row_is_auth and group_is_auth:
+        score += 110.0
+    elif row_is_auth and not group_is_auth:
         score -= 65.0
     if row_role == "MAIN_PLEADING" and group.role == "MAIN_PLEADING":
         score += 80.0
@@ -1684,9 +1778,14 @@ def _sort_groups(
                     token_doc_freq[tk] = token_doc_freq.get(tk, 0) + 1
             common_tokens = {tk for tk, cnt in token_doc_freq.items() if cnt >= 4}
 
-            # Assign each non-INDEX group to its SINGLE best-matching Index row
-            # (allows multi-part records like tracker + ATR letter or RTI form + action history to group cleanly!)
+            # Associate scanned/handwritten slips inside the same source PDF immediately following
+            # a digital portal tracker/letter when they lack their own distinct text ID.
+            # They STAY separate groups (separate Annexures!) while inheriting their parent tracker's Index row!
+            last_matched_row_idx: Optional[int] = None
+            last_matched_file: Optional[str] = None
             for g in other_groups:
+                is_bare_scan = bool(g.pages and g.pages[0].is_scanned and len((g.pages[0].text or "").strip()) < 25)
+                cur_file = g.pages[0].file_id if g.pages else ""
                 best_sc = 0.0
                 best_r_idx: Optional[int] = None
                 for r_idx, row in enumerate(rows):
@@ -1700,6 +1799,32 @@ def _sort_groups(
                 if best_r_idx is not None and best_sc >= 22.0:
                     row_to_groups.setdefault(best_r_idx, []).append(g)
                     used_gids.add(g.group_id)
+                    last_matched_row_idx = best_r_idx
+                    last_matched_file = cur_file
+                elif is_bare_scan and last_matched_row_idx is not None and cur_file == last_matched_file:
+                    # Keep adjacent scanned endorsement slip ordered right after its preceding tracker row
+                    # as its OWN SEPARATE Annexure (never merged into the tracker pages!).
+                    row_to_groups.setdefault(last_matched_row_idx, []).append(g)
+                    used_gids.add(g.group_id)
+
+            def _subtype_title(sub_g: DocumentGroup, base_part: str, slip_num: int, total_subs: int) -> str:
+                sub = _detect_doc_subtype(sub_g.pages[0]) if sub_g.pages else "generic"
+                if total_subs <= 1:
+                    return base_part
+                # Extract short parent identifier (e.g. Grievance No. XXXXX) if present
+                m_gid = re.search(r"(?:grievance|complaint)\s*(?:no\.?|code|id)?\s*[:\-]?\s*(\d{6,18})", base_part, re.I)
+                ref_tag = f"Grievance No. {m_gid.group(1)}" if m_gid else ""
+                dt_tag = f" (dated {sub_g.date_display})" if sub_g.date_display else ""
+                if sub == "official_letter":
+                    raw_l = (sub_g.pages[0].text[:400] if sub_g.pages else "").lower()
+                    kind = "Official ATR Letter" if ("atr" in raw_l or "action taken" in raw_l) else "Official Letter"
+                    return f"{ref_tag} — {kind}{dt_tag}".strip(" —") if ref_tag else f"{sub_g.title or kind}{dt_tag}"
+                if sub == "scanned_slip":
+                    label = f"Handwritten Endorsement / Slip {slip_num}" if slip_num > 0 else "Handwritten Endorsement / Slip"
+                    return f"{ref_tag} — {label}".strip(" —") if ref_tag else f"{base_part.split('(')[0].strip()} — {label}"
+                if sub == "portal_tracker":
+                    return f"{ref_tag} — Portal Tracker".strip(" —") if ref_tag else base_part
+                return sub_g.title or base_part
 
             for r_idx, row in enumerate(rows):
                 r_role, _ = classify_text_role(row["particulars"], row["particulars"])
@@ -1707,27 +1832,67 @@ def _sort_groups(
                     continue
                 matched_list = row_to_groups.get(r_idx) or []
                 if matched_list:
-                    # Merge multi-part segments mapped to this single Index row into one contiguous group
-                    # (put the primary form/tracker/longest page first)
-                    matched_list.sort(key=lambda gg: (0 if "form details" in gg.pages[0].text[:120].lower() or "complaint code" in gg.pages[0].text[:120].lower() else 1, -len(gg.pages)))
-                    head_g = matched_list[0]
-                    for extra_g in matched_list[1:]:
-                        head_g.pages.extend(extra_g.pages)
-                        for sn in extra_g.source_names:
-                            if sn not in head_g.source_names:
-                                head_g.source_names.append(sn)
-                        for did in extra_g.detected_ids:
-                            if did not in head_g.detected_ids:
-                                head_g.detected_ids.append(did)
-                    head_g.matched_index_row = r_idx
-                    head_g.index_row_order = r_idx
-                    head_g.index_raw_prefix = str(row.get("raw_prefix") or "")
-                    head_g.index_particulars = str(row.get("particulars") or head_g.title)
-                    head_g.index_annexure = str(row.get("annexure") or "")
-                    head_g.index_has_numbering = bool(row.get("has_numbering"))
-                    if head_g.index_annexure and not head_g.annexure_label:
-                        head_g.annexure_label = head_g.index_annexure
-                    ordered.append(head_g)
+                    # Group ONLY identical non-scanned subtypes sharing the same document layout
+                    # (e.g. multi-page portal printout + action history + status report for the same RTI code).
+                    # Distinct formats (Portal Tracker vs Official ATR Letter vs each Handwritten Slip)
+                    # STAY SEPARATE Annexures with their own Index row, Bookmark, and Stamp!
+                    def _sub_sort_key(gg: DocumentGroup) -> Tuple[int, str, int]:
+                        sub = _detect_doc_subtype(gg.pages[0]) if gg.pages else "generic"
+                        rank = {"portal_tracker": 0, "official_letter": 1, "scanned_slip": 2, "map_diagram": 3, "generic": 4}.get(sub, 5)
+                        p_num = gg.pages[0].source_page_index if gg.pages else 0
+                        return (rank, gg.date_iso or "9999-99-99", p_num)
+
+                    # Skip merging duplicate-flagged pages during grouping so detect_duplicates still works cleanly
+                    buckets: List[DocumentGroup] = []
+                    sub_bucket_map: Dict[str, DocumentGroup] = {}
+                    for gg in matched_list:
+                        sub = _detect_doc_subtype(gg.pages[0]) if gg.pages else "generic"
+                        # Merge ONLY same-subtype portal_tracker segments (e.g. RTI Form + Action History + Status)
+                        # or generic text segments of the same document; NEVER merge official_letter into portal_tracker
+                        # and NEVER merge two distinct scanned_slips together!
+                        if sub == "portal_tracker":
+                            existing = sub_bucket_map.get(sub)
+                            if existing is not None:
+                                existing.pages.extend(gg.pages)
+                                for sn in gg.source_names:
+                                    if sn not in existing.source_names:
+                                        existing.source_names.append(sn)
+                                for did in gg.detected_ids:
+                                    if did not in existing.detected_ids:
+                                        existing.detected_ids.append(did)
+                                continue
+                            sub_bucket_map[sub] = gg
+                        buckets.append(gg)
+
+                    buckets.sort(key=_sub_sort_key)
+                    # Ensure primary portal form/tracker starts before action history pages inside its bucket
+                    for b in buckets:
+                        if _detect_doc_subtype(b.pages[0]) == "portal_tracker" and len(b.pages) > 1:
+                            b.pages.sort(key=lambda pg: (0 if ("form details" in pg.text[:140].lower() or "complaint code" in pg.text[:140].lower()) else 1, pg.source_page_index))
+
+                    total_subs = len(buckets)
+                    slip_counter = 0
+                    for sub_idx, sg in enumerate(buckets):
+                        sub = _detect_doc_subtype(sg.pages[0]) if sg.pages else "generic"
+                        if sub == "scanned_slip":
+                            slip_counter += 1
+                        sg.matched_index_row = r_idx
+                        sg.index_row_order = float(r_idx) + sub_idx * 0.01
+                        base_sno = str(row.get("s_no") or "").strip()
+                        if total_subs > 1 and base_sno:
+                            suffix = chr(97 + sub_idx) if sub_idx < 26 else str(sub_idx + 1)
+                            sg.index_raw_prefix = f"{base_sno}{suffix}."
+                        else:
+                            sg.index_raw_prefix = str(row.get("raw_prefix") or "")
+                        sg.index_particulars = _subtype_title(sg, str(row.get("particulars") or sg.title), slip_counter, total_subs)
+                        sg.index_annexure = str(row.get("annexure") or "")
+                        sg.index_has_numbering = bool(row.get("has_numbering"))
+                        if sg.index_annexure and not sg.annexure_label and sg.role not in CORE_PLEADING_ROLES:
+                            sg.annexure_label = sg.index_annexure
+                        # Ensure matched non-core sub-documents in Mode A are classified as ANNEXURE so they receive stamps!
+                        if total_subs > 1 and sg.role not in CORE_PLEADING_ROLES:
+                            sg.role = "ANNEXURE"
+                        ordered.append(sg)
                 else:
                     label = row.get("annexure") or (f"S.No. {row['s_no']}" if row.get("s_no") else row["particulars"][:32])
                     missing_items.append({
@@ -1831,8 +1996,8 @@ def analyze_legal_bundle(
                     continue
                 ai_role = str(item.get("role") or "").strip().upper()
                 if ai_role in LEGAL_ROLES:
-                    # Do not let weak AI override a high-confidence rule-detected INDEX
-                    if g.role == "INDEX" and g.confidence >= 0.90 and ai_role != "INDEX":
+                    # Never let AI downgrade a high-confidence Core Pleading (INDEX, AUTHORIZATION, AFFIDAVIT, etc.)
+                    if g.role in CORE_PLEADING_ROLES and g.confidence >= 0.90 and ai_role != g.role:
                         pass
                     else:
                         g.role = ai_role
@@ -2039,7 +2204,7 @@ def _render_index_pdf_doc(
         target_p1 = r.get("target_page_1based")
         clickable = isinstance(target_p1, int) and target_p1 >= 1
 
-        row_h = max(24.0, estimate_block_height(part_txt, col_w[1] - 12.0, fontsize=10.5, line_height=1.28) + 8.0)
+        row_h = max(26.0, estimate_block_height(part_txt, col_w[1] - 20.0, fontsize=10.0, line_height=1.32) + 12.0)
         if y + row_h > A4_HEIGHT_PT - mb - sig_reserve:
             page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
             page_idx += 1
@@ -2054,8 +2219,8 @@ def _render_index_pdf_doc(
         r_annex = fitz.Rect(col_x[2] + 2, y + 5, col_x[2] + col_w[2] - 2, y + row_h - 2)
         r_page = fitz.Rect(col_x[3] + 2, y + 5, col_x[3] + col_w[3] - 2, y + row_h - 2)
 
-        insert_rich_text(page, r_sno, str(r.get("s_no", "") or "—"), fontsize=10.0, align="center")
-        _insert_link_text(page, r_part, part_txt, fontsize=10.5, align="left", is_link=clickable)
+        insert_rich_text(page, r_sno, str(r.get("s_no", "") or "—"), fontsize=9.8, align="center")
+        _insert_link_text(page, r_part, part_txt, fontsize=10.0, align="left", is_link=clickable, line_height=1.30)
         _insert_link_text(page, r_annex, annex_txt or "—", fontsize=9.5, align="center", is_link=bool(clickable and annex_txt))
         _insert_link_text(page, r_page, page_txt, fontsize=10.0, bold=True, align="center", is_link=clickable)
 
@@ -2444,7 +2609,7 @@ def _build_canonical_manifest(
                 exact_label = display_title
 
             combined.append((
-                g.index_row_order if g.index_row_order is not None else 999,
+                float(g.index_row_order) if g.index_row_order is not None else 999.0,
                 {
                     "group_id": g.group_id,
                     "role": g.role,
@@ -2469,7 +2634,7 @@ def _build_canonical_manifest(
             m_annex = _canonical_annexure_code(str(mi.get("annexure") or "")) if mi.get("annexure") else ""
             m_part = _strip_annexure_mentions(str(mi.get("particulars") or ""), m_annex)
             combined.append((
-                int(mi.get("index_row_order", 998)),
+                float(mi.get("index_row_order", 998)),
                 {
                     "group_id": "",
                     "role": "MISSING",
