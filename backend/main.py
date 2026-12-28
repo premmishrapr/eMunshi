@@ -115,6 +115,7 @@ app.add_middleware(
         "X-Compress-Note",
         "Content-Disposition",
         "Content-Length",
+        "X-Needs-Review-Count",
     ],
 )
 
@@ -1482,6 +1483,7 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
         safe_ascii = lambda v: "".join(ch for ch in str(v or "") if 32 <= ord(ch) <= 126)[:180]
         file_size_bytes = os.path.getsize(out_path)
         background_tasks.add_task(_cleanup_job, req.job_id)
+        needs_review_cnt = sum(1 for m in (meta.get("manifest_items") or []) if m.get("needs_review"))
         return FileResponse(
             out_path,
             media_type="application/pdf",
@@ -1491,6 +1493,7 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
                 "Content-Disposition": f'attachment; filename="{safe_ascii(out_filename)}"',
                 "Content-Length": str(file_size_bytes),
                 "X-Output-Filename": safe_ascii(out_filename),
+                "X-Needs-Review-Count": str(needs_review_cnt),
                 "X-Zero-Retention-Deleted": "true",
                 "X-Total-Pages": str(meta["total_pages"]),
                 "X-File-Size-MB": str(meta.get("file_size_mb", "")),

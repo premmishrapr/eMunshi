@@ -135,15 +135,24 @@ _ID_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("FIR", re.compile(r"\bFIR\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{2,24})", re.I)),
     ("RTI", re.compile(r"\bRTI(?:\s*(?:App(?:lication)?|Request|Appeal))?\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
     ("ARN", re.compile(r"\bARN\s*[:\-#]?\s*([A-Za-z0-9/\-]{4,28})", re.I)),
-    ("GRV", re.compile(r"\b(?:Grievance|Complaint|PGC)\s*(?:No\.?|Code|ID|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
+    ("GRV", re.compile(r"\b(?:Grievance|Complaint|Ticket|Token|Diary)\s*(?:No\.?|Code|ID|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
     ("INV", re.compile(r"\bInvoice\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,24})", re.I)),
     ("TRK", re.compile(r"\b(?:Consignment|Tracking)\s*(?:No\.?|ID|#)?\s*[:\-]?\s*([A-Z]{2}\d{9}[A-Z]{2}|[A-Za-z0-9\-]{6,24})", re.I)),
-    ("CASE", re.compile(r"\b(?:Case|Suit|C\.?S\.?|W\.?P\.?|Crl\.?\s*M\.?C\.?|CC|OA)\s*(?:No\.?)?\s*[:\-]?\s*([A-Za-z0-9()/\-]{3,24})", re.I)),
-    ("REF", re.compile(r"\bRef(?:erence)?\s*(?:No\.?|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{3,28})", re.I)),
+    ("CASE", re.compile(r"\b(?:Case|Suit|C\.?S\.?|W\.?P\.?|Crl\.?\s*M\.?C\.?|SLP|CC|OA|MA)\s*(?:No\.?)?\s*[:\-]?\s*([A-Za-z0-9()/\-]{3,24})", re.I)),
+    ("REF", re.compile(r"\b(?:Ref(?:erence)?|UTR|CRN|TXN|Receipt)\s*(?:No\.?|Number|Code|ID|#)?\s*[:\-]?\s*([A-Za-z0-9/\-]{4,28})", re.I)),
 )
 
-# Universal slash-code or long numeric record identifier (e.g. DLJBD/R/2026/62396, 40094260013199)
+# Universal slash-code or long numeric/alphanumeric record identifiers (OCR whitespace normalized)
 _RECORD_TOKEN_RE = re.compile(r"\b([A-Z]{2,8}/[A-Z0-9/\-]{4,28}|\d{11,18})\b")
+_POSTAL_TRACK_RE = re.compile(r"\b([A-Z]{2})[\s\-]*(\d{3})[\s\-]*(\d{3})[\s\-]*(\d{3})[\s\-]*([A-Z]{2})\b", re.I)
+_CNR_RE = re.compile(r"\b([A-Z]{4}\d{12})\b")
+_CIN_RE = re.compile(r"\b([UL]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6})\b")
+_LABELED_MULTILINE_ID_RE = re.compile(
+    r"\b(?:CRN|CNR|CIN|UTR|ARN|REF(?:ERENCE)?|TXN|TRANSACTION|DIARY|RECEIPT|FIR|RTI|GRIEVANCE|COMPLAINT|INVOICE|TRACKING|CONSIGNMENT|TOKEN|TICKET|CASE|SUIT|WP|CS|CC|SLP|OA)"
+    r"\s*(?:NO\.?|NUMBER|CODE|ID|#)?[\s:.\-\n\r]{1,10}([A-Z0-9][A-Z0-9/\-]{4,26})(?![A-Z0-9/\-])",
+    re.I,
+)
+_REF_STOP_TOKENS = {"NUMBER", "DATED", "STATUS", "DETAILS", "HISTORY", "REPORT", "APPLICATION", "REQUEST", "APPEAL", "RECEIPT", "COPY", "PAGE", "NAME", "ADDRESS", "AMOUNT", "OFFICE"}
 
 _PORTAL_HEADER_RE = re.compile(
     r"^\s*(?:to\s*,|before\s+the\s+hon'?ble|in\s+the\s+(?:court|high\s+court|supreme\s+court)|"
@@ -305,16 +314,70 @@ def _extract_annexure_label(text: str, filename: str = "") -> str:
     return ""
 
 
-# Collapse internal spaces between digit runs (e.g. "400 94260013388" -> "40094260013388")
-_SPACED_DIGIT_ID_RE = re.compile(r"\b(?:\d{2,10}[ \t]+){1,3}\d{2,12}\b")
+# Collapse internal whitespace/hyphens/newlines inside digit runs (e.g. "400 94260013388" or "987654\n321098")
+_SPACED_DIGIT_ID_RE = re.compile(r"\b(?:\d{2,10}[ \t\r\n\-]+){1,4}\d{2,12}\b")
 
 
 def _collapse_spaced_digits(text: str) -> str:
-    """Normalize spaced numeric IDs (11-18 total digits) from OCR/handwritten text without touching dates."""
+    """Normalize spaced/hyphenated/newline-broken numeric IDs (10-18 digits) without touching dates."""
     def _repl(m: re.Match[str]) -> str:
-        compact = re.sub(r"[ \t]+", "", m.group(0))
-        return compact if 11 <= len(compact) <= 18 else m.group(0)
+        raw = m.group(0)
+        compact = re.sub(r"[ \t\r\n\-]+", "", raw)
+        if 11 <= len(compact) <= 18:
+            return compact
+        # Allow 10-digit IDs only when not formatted like an Indian phone number [6-9]xxxxxxxxx with bare spaces
+        if len(compact) == 10 and not re.fullmatch(r"[6-9]\d{9}", compact):
+            return compact
+        return raw
     return _SPACED_DIGIT_ID_RE.sub(_repl, text or "")
+
+
+def extract_reference_ids(text: str, limit_chars: int = 2400) -> set[str]:
+    """
+    Universal, domain-agnostic Indian legal reference ID extractor:
+      - Bare long numeric IDs (10-18 digits: grievance/ARN/diary/transaction/UTR/receipt)
+      - Slash-separated official codes (DEPT/TYPE/YEAR/NO: RTI, FIR, CS, WP, CC, Diary)
+      - Postal/EMS tracking codes (EDxxxxxxxxxIN, even split across lines/spaces)
+      - eCourts CNR, company CIN, and CRN/labeled alphanumeric codes across newlines
+    """
+    raw = (text or "")[:limit_chars]
+    if not raw.strip():
+        return set()
+
+    found: set[str] = set()
+    # 1. Postal tracking codes (handles OCR splits like "ED 456\n789 012 IN")
+    for m in _POSTAL_TRACK_RE.finditer(raw):
+        found.add("".join(m.groups()).upper())
+
+    # 2. Collapse OCR spaces around slashes & broken numeric IDs
+    slash_norm = re.sub(r"\s*/\s*", "/", raw)
+    collapsed = _collapse_spaced_digits(slash_norm)
+
+    for tok in _RECORD_TOKEN_RE.findall(collapsed):
+        clean = tok.upper().strip("/-")
+        if any(c.isdigit() for c in clean):
+            found.add(clean)
+
+    # 3. CNR & CIN identifiers
+    for m in _CNR_RE.finditer(collapsed.upper()):
+        found.add(m.group(1))
+    for m in _CIN_RE.finditer(collapsed.upper()):
+        found.add(m.group(1))
+
+    # 4. Labeled IDs even when separated from their label by newlines/OCR noise
+    # Use `collapsed` (not raw `slash_norm`) so newline-split numeric IDs aren't emitted as truncated halves.
+    for m in _LABELED_MULTILINE_ID_RE.finditer(collapsed):
+        cand_raw = m.group(1).splitlines()[0]
+        cand = re.sub(r"[\s\-]+", "", cand_raw).upper().strip("/:,.")
+        if cand in _REF_STOP_TOKENS or len(cand) < 5 or len(cand) > 26:
+            continue
+        if any(cand != existing and cand in existing for existing in found):
+            continue
+        digit_cnt = sum(1 for ch in cand if ch.isdigit())
+        if digit_cnt >= 3 and re.fullmatch(r"[A-Z0-9/]+", cand):
+            found.add(cand)
+
+    return found
 
 
 def _extract_generic_ids(text: str, filename: str = "") -> List[str]:
@@ -331,17 +394,17 @@ def _extract_generic_ids(text: str, filename: str = "") -> List[str]:
                     found.append(key)
             if len(found) >= 8:
                 return found
+    for ref in sorted(extract_reference_ids(hay)):
+        key = f"REF:{ref}"
+        if key not in seen and len(found) < 12:
+            seen.add(key)
+            found.append(key)
     return found
 
 
-def _extract_record_tokens(text: str, limit_chars: int = 1800) -> set[str]:
-    """Extract normalized slash-codes (e.g. DLJBD/R/2026/62396) and long numeric IDs (11-18 digits, collapsing spaces)."""
-    normalized = _collapse_spaced_digits((text or "")[:limit_chars])
-    return {
-        tok.upper().strip("/-")
-        for tok in _RECORD_TOKEN_RE.findall(normalized)
-        if any(c.isdigit() for c in tok)
-    }
+def _extract_record_tokens(text: str, limit_chars: int = 2400) -> set[str]:
+    """Thin alias delegating to universal extract_reference_ids()."""
+    return extract_reference_ids(text, limit_chars=limit_chars)
 
 
 def is_index_page(text: str, filename: str = "") -> bool:
@@ -554,7 +617,9 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                     page = doc[p_idx]
                     rect = page.rect
                     text = (page.get_text("text") or "").strip()
-                    is_scanned = len(text) < SCANNED_TEXT_THRESHOLD
+                    has_images = bool(page.get_images(full=False))
+                    # Short digital continuation pages (e.g. "it is forwarded.\n2/2") with no embedded images are NOT scans
+                    is_scanned = (len(text) < SCANNED_TEXT_THRESHOLD and has_images) or (len(text) < 10)
                     dhash_val: Optional[int] = None
                     thumb_bytes: Optional[bytes] = None
                     idx_rows: List[Dict[str, Any]] = []
@@ -570,7 +635,7 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                         thumb_bytes = _image_to_jpeg_bytes(pil_img)
                         is_blank = _is_pil_blank(pil_img)
                         ocr_txt = _try_ocr_snippet(pil_img) if not is_blank else ""
-                        if ocr_txt:
+                        if ocr_txt and len(ocr_txt.strip()) > len(text.strip()):
                             text = ocr_txt
                             has_ocr_text = len(text.strip()) >= SCANNED_TEXT_THRESHOLD
                     else:
@@ -837,7 +902,7 @@ def _is_continuation_page(pg: ExtractedPage, prev_pg: ExtractedPage) -> bool:
     # Never glue a distinctly different document format/letterhead onto the previous doc
     if curr_sub != prev_sub and curr_sub != "generic":
         return False
-    # Mid-sentence continuation ("of the UGR", "complainant,", "it is sent to") or sub-clause "(d)", "5. Please..."
+    # Mid-sentence continuation or numbered sub-clause continuing a preceding digital document
     if first_nonempty[0].islower():
         return True
     if re.match(r"^\([a-z0-9]{1,3}\)\s+", first_nonempty):
@@ -952,16 +1017,17 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
             if curr_header_tokens:
                 prev_header_tokens = prev_header_tokens | curr_header_tokens
 
-    # Merge separate ANNEXURE groups ONLY in Mode B when they share an identical strong document ID
-    # AND have the exact same document format/subtype (NEVER merge Official Letter into Portal Tracker
-    # or merge distinct scanned handwritten slips together!).
+    # Merge separate ANNEXURE groups ONLY in Mode B when they share an identical strong document ID,
+    # the exact same document format/subtype, AND (for generic docs) the same document heading
+    # so a Custody Certificate / Legal Notice citing an FIR or Invoice No. NEVER merges into it!
     merged: List[DocumentGroup] = []
-    key_to_group: Dict[Tuple[str, str], DocumentGroup] = {}
+    key_to_group: Dict[Tuple[str, str, str], DocumentGroup] = {}
     has_any_index = any(g.role == "INDEX" for g in groups)
     for g in groups:
         sub = _detect_doc_subtype(g.pages[0]) if g.pages else "generic"
         if not has_any_index and g.role == "ANNEXURE" and g.group_key and not g.annexure_label and sub != "scanned_slip":
-            mk = (g.group_key, sub)
+            title_sig = "" if sub == "portal_tracker" else re.sub(r"[^a-z0-9]+", " ", (g.title or "").lower()).strip()[:48]
+            mk = (g.group_key, sub, title_sig)
             existing = key_to_group.get(mk)
             if existing is not None:
                 existing.pages.extend(g.pages)
@@ -1059,7 +1125,7 @@ def _classify_with_gemini_batch(groups: List[DocumentGroup]) -> Tuple[bool, Dict
         "Notes:\n"
         "- Fill index_rows ONLY if an INDEX group is present and lists filing rows.\n"
         "- For ANNEXURE groups, provide a crisp human-readable title (e.g. 'Sale Deed', 'Legal Notice', 'Speed Post Receipt').\n"
-        "- For handwritten/scanned slips, carefully inspect the image for ANY Complaint No., Grievance No., ARN, FIR, or RTI ID (e.g. 'Complaint No- 40094260013388'), transcribe it with NO spaces inside digits into group_key AND include it in title. If NO ID is visible, leave group_key empty.\n"
+        "- For handwritten/scanned slips, carefully inspect the image for ANY Complaint/Grievance/FIR/RTI/ARN/UTR/Receipt/Case ID, transcribe it with NO spaces inside digits into group_key AND include it in title. If NO ID is visible, leave group_key empty.\n"
         "- Never invent missing details.\n"
     ]
 
@@ -1565,8 +1631,7 @@ def parse_index_rows(index_text: str) -> List[Dict[str, Any]]:
         rest_clean = re.sub(r"\s*\|\s*", " ", rest).strip(" :-|,")
         if len(rest_clean) < 2:
             continue
-        # Wrapped continuation line in a borderless table (e.g. "(NE)-II ATR Letter (dated 14/10/2026)"):
-        # merge into previous row instead of emitting a broken blank-S.No. floating row!
+        # Wrapped continuation line in a borderless table: merge into previous row instead of emitting blank-S.No. row!
         if not has_numbering and rows and (
             (rows[-1].get("has_numbering") and not rows[-1].get("annexure") and (
                 rest_clean[0] in "([" or rest_clean[0].islower() or re.search(r"\b(?:dated|atr|letter|report|endorsement|tracker)\b", rest_clean, re.I)
@@ -1612,7 +1677,7 @@ def _match_score(
         return -60.0
 
     # 1. Extract record-ID tokens first so exact rare header IDs are never vetoed by portal label quirks
-    # (e.g. portals printing "RTI Request No." above an Appeal code like DEPT/A/2026/60924)
+    # (e.g. portals printing a generic request label above an appeal code /A/YYYY/NNNNN)
     row_rec_toks = _extract_record_tokens(part, limit_chars=400)
     rare_row_toks = row_rec_toks - common_tokens
     head_rec_toks = _extract_record_tokens(f"{group.group_key} {group.title}\n{head_txt}", limit_chars=520)
@@ -1661,8 +1726,10 @@ def _match_score(
             score -= 60.0
 
     # 3. Role hint bonus + sharp document-type disambiguation
+    # Generic ANNEXURE == ANNEXURE gets a small tie-breaker (+8), NOT +30, so a zero-text scanned PDF
+    # with no matching ID or title tokens never blindly hijacks the first ANNEXURE row in the Index!
     if row_role == group.role and group.role != "MISC_UNCLASSIFIED":
-        score += 30.0
+        score += 8.0 if group.role == "ANNEXURE" else 30.0
     if row_is_appeal and grp_is_appeal:
         score += 95.0
     elif row_is_appeal and grp_is_request:
@@ -1782,25 +1849,89 @@ def _sort_groups(
             # Identify overly common cross-referenced IDs (appearing in 4+ groups) so they don't hijack matching
             token_doc_freq: Dict[str, int] = {}
             for g in other_groups:
-                toks = _extract_record_tokens(g.pages[0].text, limit_chars=400) if g.pages else set()
+                toks = extract_reference_ids(
+                    f"{g.group_key} {g.title}\n" + (g.pages[0].text if g.pages else ""),
+                    limit_chars=1200,
+                )
                 for tk in toks:
                     token_doc_freq[tk] = token_doc_freq.get(tk, 0) + 1
             common_tokens = {tk for tk, cnt in token_doc_freq.items() if cnt >= 4}
 
-            # STRICT ID-BASED MATCHING: NEVER attach a scanned_slip or official_letter to a
-            # preceding Index row that does not share its explicit Complaint/Grievance/ARN/RTI ID!
+            # Pre-compute normalized reference IDs per Index row for strict Two-Pass matching
+            row_ids_map: Dict[int, set[str]] = {}
+            all_index_rare_ids: set[str] = set()
+            for r_idx, row in enumerate(rows):
+                r_role, _ = classify_text_role(row["particulars"], row["particulars"])
+                if r_role == "INDEX":
+                    continue
+                r_rare = extract_reference_ids(row["particulars"], limit_chars=600) - common_tokens
+                row_ids_map[r_idx] = r_rare
+                all_index_rare_ids |= r_rare
+
+            # --- PASS 1: EXACT NORMALIZED REFERENCE-ID MATCH ---
             for g in other_groups:
-                best_sc = 0.0
+                if g.role == "MAIN_PLEADING":
+                    continue
+                head_txt = f"{g.group_key} {g.title}\n" + (g.pages[0].text[:400] if g.pages else "")
+                body_txt = f"{g.group_key} {' '.join(g.source_names)}\n" + "\n".join(p.text[:1000] for p in g.pages[:2])
+                head_ids = extract_reference_ids(head_txt, limit_chars=1200) - common_tokens
+                body_ids = extract_reference_ids(body_txt, limit_chars=2400) - common_tokens
+                if not body_ids:
+                    continue
+                top_scope = body_txt[:700]
+                m_app = re.search(r"/A/\d{4}/\d+", top_scope, re.I)
+                m_req = re.search(r"/R/\d{4}/\d+", top_scope, re.I)
+                grp_is_appeal = bool(m_app and (not m_req or m_app.start() < m_req.start()))
+                grp_is_request = bool(m_req and (not m_app or m_req.start() < m_app.start()))
+
+                best_hit = 0
                 best_r_idx: Optional[int] = None
+                for r_idx, r_rare in row_ids_map.items():
+                    if not r_rare:
+                        continue
+                    row = rows[r_idx]
+                    part_l = row["particulars"].lower()
+                    row_is_appeal = "appeal" in part_l
+                    row_is_request = ("request" in part_l) and not row_is_appeal
+                    head_hits = len(r_rare.intersection(head_ids))
+                    body_hits = len(r_rare.intersection(body_ids))
+                    if head_hits > 0:
+                        hit_score = head_hits * 10 + body_hits
+                    elif body_hits > 0 and not ((row_is_request and grp_is_appeal) or (row_is_appeal and grp_is_request)):
+                        hit_score = body_hits
+                    else:
+                        continue
+                    if hit_score > best_hit:
+                        best_hit = hit_score
+                        best_r_idx = r_idx
+                if best_r_idx is not None:
+                    row_to_groups.setdefault(best_r_idx, []).append(g)
+                    used_gids.add(g.group_id)
+
+            # --- PASS 2: SEMANTIC / ROLE / DATE / TITLE MATCH (STRICT NEGATIVE GUARD) ---
+            for g in other_groups:
+                if g.group_id in used_gids:
+                    continue
+                g_rare_ids = extract_reference_ids(
+                    f"{g.group_key} {g.title}\n" + (g.pages[0].text[:800] if g.pages else ""),
+                    limit_chars=1200,
+                ) - common_tokens
+                # Negative guard: if this group carries an explicit rare ID belonging to an Index row
+                # (e.g. blocked only by conflict), never steal it onto a different unrelated row!
+                conflicting_id = bool(g_rare_ids and g_rare_ids.intersection(all_index_rare_ids))
+                best_sc = 0.0
+                best_r_idx = None
                 for r_idx, row in enumerate(rows):
                     r_role, _ = classify_text_role(row["particulars"], row["particulars"])
                     if r_role == "INDEX":
+                        continue
+                    if conflicting_id and not g_rare_ids.intersection(row_ids_map.get(r_idx, set())):
                         continue
                     sc = _match_score(row, g, common_tokens=common_tokens)
                     if sc > best_sc:
                         best_sc = sc
                         best_r_idx = r_idx
-                if best_r_idx is not None and best_sc >= 22.0:
+                if best_r_idx is not None and best_sc >= 28.0:
                     row_to_groups.setdefault(best_r_idx, []).append(g)
                     used_gids.add(g.group_id)
 
@@ -1808,16 +1939,20 @@ def _sort_groups(
                 sub = _detect_doc_subtype(sub_g.pages[0]) if sub_g.pages else "generic"
                 if total_subs <= 1:
                     return base_part
-                # Extract short parent identifier (e.g. Grievance No. XXXXX) if present
-                m_gid = re.search(r"(?:grievance|complaint)\s*(?:no\.?|code|id)?\s*[:\-]?\s*(\d{6,18})", base_part, re.I)
-                ref_tag = f"Grievance No. {m_gid.group(1)}" if m_gid else ""
+                # Universal reference tag extracted from parent row (works for Grievance/FIR/Invoice/Diary/Case ID)
+                m_ref = re.search(
+                    r"((?:grievance|complaint|fir|invoice|diary|ticket|ref(?:erence)?)\s*(?:no\.?|code|id)?\s*[:\-]?\s*[A-Z0-9/\-]{5,24})",
+                    base_part,
+                    re.I,
+                )
+                ref_tag = " ".join(m_ref.group(1).split()) if m_ref else ""
                 dt_tag = f" (dated {sub_g.date_display})" if sub_g.date_display else ""
                 if sub == "official_letter":
                     raw_l = (sub_g.pages[0].text[:400] if sub_g.pages else "").lower()
-                    kind = "Official ATR Letter" if ("atr" in raw_l or "action taken" in raw_l) else "Official Letter"
+                    kind = "Official Action Taken Letter" if (re.search(r"\batr\b", raw_l) or "action taken" in raw_l) else "Official Letter"
                     return f"{ref_tag} — {kind}{dt_tag}".strip(" —") if ref_tag else f"{sub_g.title or kind}{dt_tag}"
                 if sub == "scanned_slip":
-                    label = f"Handwritten Endorsement / Slip {slip_num}" if slip_num > 0 else "Handwritten Endorsement / Slip"
+                    label = f"Scanned / Handwritten Slip {slip_num}" if slip_num > 0 else "Scanned / Handwritten Slip"
                     return f"{ref_tag} — {label}".strip(" —") if ref_tag else f"{base_part.split('(')[0].strip()} — {label}"
                 if sub == "portal_tracker":
                     return f"{ref_tag} — Portal Tracker".strip(" —") if ref_tag else base_part
@@ -1868,7 +2003,7 @@ def _sort_groups(
                     #   (2) Status Report
                     #   (3) Other portal pages
                     for b in buckets:
-                        if _detect_doc_subtype(b.pages[0]) == "portal_tracker" and len(b.pages) > 1:
+                        if len(b.pages) > 1:
                             b.pages = _order_pages_within_portal_group(b.pages)
 
                     total_subs = len(buckets)
@@ -1910,16 +2045,19 @@ def _sort_groups(
                         "message": f"Missing Document listed in Index ({label}): {row['particulars']}",
                     })
 
-            # Append unmatched extra documents at the end
+            # Append unmatched extra evidence documents at the end (NEVER silently orphaned —
+            # _build_canonical_manifest gives each its own Index row, Bookmark, and Annexure stamp!)
             extras = [g for g in other_groups if g.group_id not in used_gids]
-            extras.sort(key=lambda g: (ROLE_HIERARCHY_RANK.get(g.role, 11), g.date_iso or "9999-99-99", g.title.lower()))
+            extras.sort(key=lambda g: (ROLE_HIERARCHY_RANK.get(g.role, 12), g.date_iso or "9999-99-99", g.title.lower()))
             for g in extras:
                 g.is_extra = True
+                if g.role not in CORE_PLEADING_ROLES:
+                    g.role = "ANNEXURE"
                 ordered.append(g)
                 warnings.append({
                     "code": "EXTRA_DOCUMENT",
                     "severity": "warning",
-                    "message": f"Extra / Not in Index: {g.title} ({', '.join(g.source_names)})",
+                    "message": f"Needs Review — Extra / Not in Index: {g.title} ({', '.join(g.source_names)}). Included as its own Annexure at the end.",
                 })
 
             return "index_first", ordered, missing_items, warnings
@@ -2636,6 +2774,7 @@ def _build_canonical_manifest(
         cur = p_end + 1
 
     # Assign UNIQUE annexure codes strictly to non-core supporting annexures (NEVER Core Pleadings, ZERO duplicates!)
+    # Includes unmatched extra evidence groups so ZERO silent orphan pages exist anywhere in the output PDF.
     row_sub_counts: Dict[int, int] = {}
     for g in body_groups:
         if g.role not in CORE_PLEADING_ROLES and g.matched_index_row is not None:
@@ -2644,12 +2783,13 @@ def _build_canonical_manifest(
     used_codes: set[str] = set()
     group_annex_code: Dict[str, str] = {}
     annex_seq = 0
+    extra_seq = 0
     for g in body_groups:
         is_core = g.role in CORE_PLEADING_ROLES
         if is_core:
             group_annex_code[g.group_id] = ""
             continue
-        is_annex = (g.role == "ANNEXURE") or bool(g.annexure_label) or bool(g.index_annexure)
+        is_annex = (g.role == "ANNEXURE") or bool(g.annexure_label) or bool(g.index_annexure) or bool(g.is_extra)
         if not is_annex:
             group_annex_code[g.group_id] = ""
             continue
@@ -2669,6 +2809,10 @@ def _build_canonical_manifest(
             elif not strict_index_only:
                 annex_seq += 1
                 cand = f"ANNEXURE {prefix_clean}-{annex_seq}"
+            elif g.is_extra or g.matched_index_row is None:
+                # Zero silent orphan pages: assign a clean unique Annexure code to extra unmatched evidence
+                extra_seq += 1
+                cand = f"ANNEXURE ADDL-{extra_seq}"
             else:
                 # Strict Mode A: do not invent an Annexure label if the uploaded Index row had none
                 cand = ""
@@ -2685,10 +2829,14 @@ def _build_canonical_manifest(
 
     manifest: List[Dict[str, Any]] = []
     if strict_index_only:
-        combined: List[Tuple[int, Dict[str, Any]]] = []
+        combined: List[Tuple[float, Dict[str, Any]]] = []
+        max_row_ord = 0.0
+        has_any_numbered = any(g.index_has_numbering for g in body_groups if g.matched_index_row is not None)
         for g in body_groups:
             if g.matched_index_row is None:
                 continue
+            r_ord = float(g.index_row_order) if g.index_row_order is not None else 999.0
+            max_row_ord = max(max_row_ord, r_ord)
             p_start, p_end = group_phys[g.group_id]
             b_start = p_start - index_page_count
             b_end = p_end - index_page_count
@@ -2710,13 +2858,14 @@ def _build_canonical_manifest(
                 exact_label = display_title
 
             combined.append((
-                float(g.index_row_order) if g.index_row_order is not None else 999.0,
+                r_ord,
                 {
                     "group_id": g.group_id,
                     "role": g.role,
                     "is_core_pleading": is_core,
                     "is_annexure": bool(stamp_code),
                     "is_missing": False,
+                    "needs_review": False,
                     "s_no": s_no_disp,
                     "title": clean_title[:160],
                     "display_title": display_title[:180],
@@ -2732,16 +2881,19 @@ def _build_canonical_manifest(
                 },
             ))
         for mi in (missing_items or []):
+            m_ord = float(mi.get("index_row_order", 998))
+            max_row_ord = max(max_row_ord, m_ord)
             m_annex = _canonical_annexure_code(str(mi.get("annexure") or "")) if mi.get("annexure") else ""
             m_part = _strip_annexure_mentions(str(mi.get("particulars") or ""), m_annex)
             combined.append((
-                float(mi.get("index_row_order", 998)),
+                m_ord,
                 {
                     "group_id": "",
                     "role": "MISSING",
                     "is_core_pleading": False,
                     "is_annexure": False,
                     "is_missing": True,
+                    "needs_review": True,
                     "s_no": str(mi.get("s_no") or ""),
                     "title": m_part,
                     "display_title": f"{m_part} [MISSING — NOT UPLOADED]",
@@ -2754,6 +2906,45 @@ def _build_canonical_manifest(
                     "start_page": None,
                     "end_page": None,
                     "stamp_page_idx0": None,
+                },
+            ))
+        # Append unmatched extra evidence pages strictly AFTER all Index rows (ZERO silent orphan pages!)
+        extra_idx = 0
+        for g in body_groups:
+            if g.matched_index_row is not None or g.role in CORE_PLEADING_ROLES:
+                continue
+            extra_idx += 1
+            p_start, p_end = group_phys[g.group_id]
+            b_start = p_start - index_page_count
+            b_end = p_end - index_page_count
+            b_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
+            annex_code = group_annex_code.get(g.group_id, "")
+            raw_title = " ".join((g.title or "Additional Document").split()).strip()
+            clean_title = _strip_annexure_mentions(raw_title, annex_code)
+            display_title = f"{annex_code}: {clean_title}" if annex_code else clean_title
+            s_no_disp = f"E{extra_idx}" if has_any_numbered else ""
+            exact_label = f"{s_no_disp}. {display_title}" if s_no_disp else display_title
+            combined.append((
+                max_row_ord + 1.0 + extra_idx * 0.01,
+                {
+                    "group_id": g.group_id,
+                    "role": "ANNEXURE",
+                    "is_core_pleading": False,
+                    "is_annexure": bool(annex_code),
+                    "is_missing": False,
+                    "needs_review": True,
+                    "s_no": s_no_disp,
+                    "title": clean_title[:160],
+                    "display_title": display_title[:180],
+                    "exact_label": exact_label[:180],
+                    "annexure_code": annex_code,
+                    "index_annexure_col": annex_code,
+                    "body_start": b_start,
+                    "body_end": b_end,
+                    "body_range": b_range,
+                    "start_page": p_start,
+                    "end_page": p_end,
+                    "stamp_page_idx0": (p_start - 1) if annex_code else None,
                 },
             ))
         combined.sort(key=lambda x: x[0])
@@ -2779,6 +2970,7 @@ def _build_canonical_manifest(
                 "is_core_pleading": is_core,
                 "is_annexure": bool(annex_code),
                 "is_missing": False,
+                "needs_review": g.role == "MISC_UNCLASSIFIED",
                 "s_no": str(row_num),
                 "title": clean_title[:160],
                 "display_title": display_title[:180],
@@ -2792,6 +2984,15 @@ def _build_canonical_manifest(
                 "end_page": p_end,
                 "stamp_page_idx0": (p_start - 1) if (stamp_annexures and annex_code) else None,
             })
+
+    # Hard invariant before rendering: ZERO duplicate ANNEXURE labels across all rows and stamps
+    seen_annex_invariant: set[str] = set()
+    for mi in manifest:
+        ac = mi.get("annexure_code") or ""
+        if ac:
+            if ac in seen_annex_invariant:
+                raise RuntimeError(f"Duplicate annexure code invariant violated: {ac}")
+            seen_annex_invariant.add(ac)
 
     return manifest
 

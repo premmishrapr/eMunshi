@@ -28,6 +28,7 @@ from backend.legal_sorter import (
     analyze_legal_bundle,
     build_sorted_filing_pdf,
     compress_pdf_to_target,
+    extract_reference_ids,
     sanitize_pdf_filename,
 )
 from backend.main import JOBS, app
@@ -228,16 +229,19 @@ def test_mode_a_numbered_index_strict_toc_and_links() -> None:
             links1 = _goto_targets(doc1, 0)
             print("Mode A (numbered, replaced) TOC:", toc1)
             print("Mode A (numbered, replaced) link targets:", sorted(links1))
-            # Strict Index-Only: Index + 3 matched rows ONLY (missing row 2 omitted, extra scan excluded, no Annexures parent!)
-            assert len(toc1) == 4
+            # Rule 3 (Zero Silent Orphan Pages): Index + 3 matched rows in exact order + E1 extra evidence annexure
+            # Missing row 2 omitted from TOC, NO "Annexures" parent node!
+            assert len(toc1) == 5, f"Expected 5 TOC entries (Index + 3 matched + E1 extra), got {toc1}"
             assert toc1[0] == [1, "Index", 1]
             assert toc1[1][1].startswith("1. ") and toc1[1][2] == 2
             assert toc1[2][1].startswith("3. ") and "ANNEXURE B" in toc1[2][1].upper() and toc1[2][2] == 3
             assert toc1[3][1].startswith("4. ") and toc1[3][2] == 5
+            assert toc1[4][1].startswith("E1. ") and "ANNEXURE ADDL-1" in toc1[4][1].upper() and toc1[4][2] == 6
             assert not any("Annexures" == t[1] for t in toc1)
-            assert not any("Scan Letter" in t[1] for t in toc1)
             assert not any("Agreement" in t[1] for t in toc1)
-            assert links1 == {t[2] for t in toc1[1:]} == {2, 3, 5}
+            assert links1 == {t[2] for t in toc1[1:]} == {2, 3, 5, 6}
+            assert "ANNEXURE ADDL-1" in doc1[5].get_text("text")
+            assert any(m.get("needs_review") and m.get("annexure_code") == "ANNEXURE ADDL-1" for m in meta1["manifest_items"])
             assert "MISSING" in doc1[0].get_text("text")
         finally:
             doc1.close()
@@ -255,7 +259,8 @@ def test_mode_a_numbered_index_strict_toc_and_links() -> None:
             links2 = _goto_targets(doc2, 0)
             print("Mode A (numbered, original overlay) link targets:", sorted(links2), f"({len(doc2[0].get_links())} rects)")
             assert toc2 == toc1
-            assert links2 == {t[2] for t in toc2[1:]} == {2, 3, 5}
+            # Original uploaded Index only has text for the 3 matched rows (extra E1 wasn't in original Index text)
+            assert links2 == {2, 3, 5}
             assert meta2["index_links_count"] >= 3
         finally:
             doc2.close()
@@ -857,6 +862,275 @@ def test_audit_strict_id_rotated_scan_and_rti_order() -> None:
     print("AUDIT_STRICT_ID_ROTATED_SCAN_AND_RTI_ORDER_OK")
 
 
+def _assert_generic_invariants(doc: fitz.Document, manifest: list[dict], expected_annex_count: int | None = None) -> None:
+    """Assert universal filing invariants across ANY synthetic Indian court/tribunal fixture."""
+    annex_codes = [m["annexure_code"] for m in manifest if m.get("is_annexure")]
+    assert len(annex_codes) == len(set(annex_codes)), f"Duplicate ANNEXURE labels: {annex_codes}"
+    if expected_annex_count is not None:
+        assert len(annex_codes) == expected_annex_count, f"Expected {expected_annex_count} annexures, got {annex_codes}"
+    # Every body page (phys p.2..end) must display Page X of M
+    body_m = len(doc) - 1
+    assert "Page 1 of" not in doc[0].get_text("text"), "INDEX page must stay unnumbered!"
+    for bp in range(1, len(doc)):
+        pg_txt = doc[bp].get_text("text")
+        assert f"Page {bp} of {body_m}" in pg_txt, f"Missing Page {bp} of {body_m} on phys p.{bp + 1} (rot={doc[bp].rotation})"
+    # Every annexure has an on-page stamp AND matching TOC bookmark
+    toc_map = {t[2]: t[1] for t in doc.get_toc()[1:]}
+    for mi in manifest:
+        if mi.get("is_missing"):
+            continue
+        assert toc_map.get(mi["start_page"]) == mi["exact_label"], (
+            f"TOC mismatch on p.{mi['start_page']}: {toc_map.get(mi['start_page'])} != {mi['exact_label']}"
+        )
+        if mi.get("is_annexure"):
+            stamp_p = mi["stamp_page_idx0"]
+            assert stamp_p is not None and mi["annexure_code"] in doc[stamp_p].get_text("text"), (
+                f"Orphan/unstamped annexure {mi['annexure_code']} on phys p.{(stamp_p or 0) + 1}"
+            )
+        elif mi.get("is_core_pleading"):
+            pg_tr = doc[mi["start_page"] - 1].get_text("text")
+            assert "ANNEXURE P-" not in pg_tr and "ANNEXURE R-" not in pg_tr, (
+                f"Core pleading erroneously stamped: {mi}"
+            )
+
+
+def test_extract_reference_ids_unit() -> None:
+    """Direct unit checks on universal OCR-tolerant extract_reference_ids()."""
+    ids_post = extract_reference_ids("Consignment No. ED 456\n789 012 IN booked at GPO")
+    assert "ED456789012IN" in ids_post, f"Missing normalized postal tracking code: {ids_post}"
+    assert "ED456" not in ids_post, f"Truncated half-token leaked: {ids_post}"
+
+    ids_cnr = extract_reference_ids("Case Status\nCNR: DLCT010098762026\nNext Date: 01.02.2027")
+    assert "DLCT010098762026" in ids_cnr, f"Missing CNR: {ids_cnr}"
+
+    ids_cin = extract_reference_ids("Company Master Data\nCIN: U72200DL2020PTC123456")
+    assert "U72200DL2020PTC123456" in ids_cin, f"Missing CIN: {ids_cin}"
+
+    ids_slash = extract_reference_ids("Invoice Ref: INV / 2026 / 045\nTax payable")
+    assert "INV/2026/045" in ids_slash, f"Missing OCR-spaced slash code: {ids_slash}"
+
+    ids_nl = extract_reference_ids("Reference\nNumber\n\n987654\n321098\nVerified")
+    assert "987654321098" in ids_nl, f"Missing newline-broken 12-digit ID: {ids_nl}"
+    assert "987654" not in ids_nl, f"Truncated half of 12-digit ID leaked: {ids_nl}"
+
+    # Bare 10-digit Indian mobile numbers must NOT be treated as document reference IDs
+    ids_phone = extract_reference_ids("Contact Mobile: 98765 43210\nCall between 10am-5pm")
+    assert "9876543210" not in ids_phone, f"Indian phone number mistakenly extracted as ID: {ids_phone}"
+
+    print("EXTRACT_REFERENCE_IDS_UNIT_OK")
+
+
+def test_fixture_civil_commercial_suit() -> None:
+    """Fixture 1 (Civil / Commercial Court): Plaint + Vakalatnama + Affidavit + Invoice + Legal Notice + OCR-split Speed Post."""
+    with tempfile.TemporaryDirectory() as tmp:
+        idx_pdf = _make_text_pdf(os.path.join(tmp, "idx.pdf"), [
+            "INDEX\nS.No. | Particulars | Annexure | Page No.\n"
+            "1. Commercial Plaint\n"
+            "2. Supporting Affidavit\n"
+            "3. Vakalatnama\n"
+            "4. Tax Invoice No. INV/2026/045 | Annexure P-1\n"
+            "5. Legal Notice dated 05.09.2026 | Annexure P-2\n"
+            "6. Speed Post Receipt (ED456789012IN) | Annexure P-3\n",
+        ])
+        post_pdf = _make_text_pdf(os.path.join(tmp, "post.pdf"), [
+            "INDIA POST SPEED POST RECEIPT\nConsignment No.\nED 456\n789 012 IN\nDated: 06.09.2026\nProof of dispatch.",
+        ])
+        inv_pdf = _make_text_pdf(os.path.join(tmp, "inv.pdf"), [
+            "TAX INVOICE\nInvoice No. INV / 2026 / 045\nDated: 12.08.2026\nAmount: Rs. 4,50,000/-",
+        ])
+        notice_pdf = _make_text_pdf(os.path.join(tmp, "notice.pdf"), [
+            "LEGAL NOTICE\nDated: 05.09.2026\nCalling upon Defendant to clear outstanding invoice dues.",
+        ])
+        vak_pdf = _make_text_pdf(os.path.join(tmp, "vak.pdf"), [
+            "VAKALATNAMA\nIn the Court of District Judge (Commercial), Patiala House\nAdvocate appointed.",
+        ])
+        aff_pdf = _make_text_pdf(os.path.join(tmp, "aff.pdf"), [
+            "SUPPORTING AFFIDAVIT\nStatement of Truth solemnly affirmed by Authorized Representative.",
+        ])
+        plaint_pdf = _make_text_pdf(os.path.join(tmp, "plaint.pdf"), [
+            "IN THE COURT OF DISTRICT JUDGE (COMMERCIAL), PATIALA HOUSE\n"
+            "Apex Traders Pvt. Ltd. v. Metro Builders LLP\n"
+            "COMMERCIAL PLAINT\nSuit for recovery of Rs. 4,50,000/- with interest.",
+        ])
+
+        rep = analyze_legal_bundle([
+            {"filename": "post.pdf", "path": post_pdf},
+            {"filename": "inv.pdf", "path": inv_pdf},
+            {"filename": "vak.pdf", "path": vak_pdf},
+            {"filename": "notice.pdf", "path": notice_pdf},
+            {"filename": "idx.pdf", "path": idx_pdf},
+            {"filename": "aff.pdf", "path": aff_pdf},
+            {"filename": "plaint.pdf", "path": plaint_pdf},
+        ], use_ai=False, annexure_style="P")
+        assert rep["mode"] == "index_first"
+        assert len(rep["missing_items"]) == 0, f"Unexpected missing items (OCR-split tracking failed?): {rep['missing_items']}"
+
+        out_pdf = os.path.join(tmp, "civil_comm_out.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            missing_items=rep["missing_items"], skip_duplicates=True,
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+        )
+        assert [m["annexure_code"] for m in meta["manifest_items"] if m["is_annexure"]] == [
+            "ANNEXURE P-1", "ANNEXURE P-2", "ANNEXURE P-3",
+        ]
+        doc = fitz.open(out_pdf)
+        try:
+            _assert_generic_invariants(doc, meta["manifest_items"], expected_annex_count=3)
+            # Confirm OCR-split Speed Post receipt matched row 6 (final body page)
+            assert "ED 456" in doc[-1].get_text("text")
+        finally:
+            doc.close()
+    print("FIXTURE_CIVIL_COMMERCIAL_SUIT_OK")
+
+
+def test_fixture_criminal_bail_application() -> None:
+    """Fixture 2 (Criminal Bail): Bail App + Memo of Parties + FIR + Medical Report + Custody Certificate (Mode B)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        custody_pdf = _make_text_pdf(os.path.join(tmp, "custody.pdf"), [
+            "CUSTODY CERTIFICATE\nDated: 20.11.2026\nIssued by Superintendent Central Jail regarding undertrial in FIR No. PS/FIR/2026/088.",
+        ])
+        med_pdf = _make_text_pdf(os.path.join(tmp, "med.pdf"), [
+            "MEDICAL REPORT\nDated: 12.10.2026\nMLC Examination report of injured person.",
+        ])
+        fir_pdf = _make_text_pdf(os.path.join(tmp, "fir.pdf"), [
+            "FIRST INFORMATION REPORT\nFIR No. PS/FIR/2026/088\nDated: 02.10.2026\nRegistered u/s 318 BNS.",
+        ])
+        memo_pdf = _make_text_pdf(os.path.join(tmp, "memo.pdf"), [
+            "MEMO OF PARTIES\nVikram Singh v. State of NCT of Delhi",
+        ])
+        bail_pdf = _make_text_pdf(os.path.join(tmp, "bail.pdf"), [
+            "BEFORE THE HON'BLE HIGH COURT OF DELHI\n"
+            "Vikram Singh v. State of NCT of Delhi\n"
+            "BAIL APPLICATION\nRegular Bail Application under Section 483 BNSS.",
+        ])
+
+        rep = analyze_legal_bundle([
+            {"filename": "custody.pdf", "path": custody_pdf},
+            {"filename": "med.pdf", "path": med_pdf},
+            {"filename": "fir.pdf", "path": fir_pdf},
+            {"filename": "memo.pdf", "path": memo_pdf},
+            {"filename": "bail.pdf", "path": bail_pdf},
+        ], use_ai=False, annexure_style="P")
+        assert rep["mode"] == "hierarchy_auto_index"
+        roles = [it["role"] for it in rep["items"]]
+        assert roles == ["MEMO_OF_PARTIES", "MAIN_PLEADING", "ANNEXURE", "ANNEXURE", "ANNEXURE"], f"Got roles: {roles}"
+
+        out_pdf = os.path.join(tmp, "bail_out.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+        )
+        doc = fitz.open(out_pdf)
+        try:
+            _assert_generic_invariants(doc, meta["manifest_items"], expected_annex_count=3)
+            # Chronological annexure order: FIR (02.10) -> Medical (12.10) -> Custody (20.11)
+            assert "PS/FIR/2026/088" in doc[3].get_text("text")
+            assert "MEDICAL REPORT" in doc[4].get_text("text")
+            assert "CUSTODY CERTIFICATE" in doc[5].get_text("text")
+        finally:
+            doc.close()
+    print("FIXTURE_CRIMINAL_BAIL_APPLICATION_OK")
+
+
+def test_fixture_mixed_rotated_scan_standalone_id() -> None:
+    """Fixture 3 (Mixed Rotated Scan): 90-deg rotated evidence page with bare newline-split 12-digit ID."""
+    with tempfile.TemporaryDirectory() as tmp:
+        idx_pdf = _make_text_pdf(os.path.join(tmp, "idx.pdf"), [
+            "INDEX\nS.No. | Particulars | Annexure | Page No.\n"
+            "1. Writ Petition\n"
+            "2. Representation No. 111122223333 | Annexure P-1\n"
+            "3. Payment Receipt No. 987654321098 | Annexure P-2\n",
+        ])
+        wp_pdf = _make_text_pdf(os.path.join(tmp, "wp.pdf"), [
+            "BEFORE THE HON'BLE HIGH COURT\nWRIT PETITION\nPetitioner v. Union of India.",
+        ])
+        rep_a = _make_text_pdf(os.path.join(tmp, "rep_a.pdf"), [
+            "REPRESENTATION LETTER\nRef No. 111122223333\nSubmitted on 01.08.2026.",
+        ])
+        # Build a 90-degree rotated image-only PDF carrying an OCR text layer with bare standalone newline-split 12-digit ID
+        # placed right after rep_a to prove Pass 1 ID match + strict negative guard moves it to Annexure P-2!
+        rot_id_path = os.path.join(tmp, "rot90_receipt.pdf")
+        img = Image.new("RGB", (600, 840), (245, 245, 245))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([50, 90, 540, 130], fill=(25, 25, 25))
+        draw.rectangle([50, 180, 460, 215], fill=(40, 40, 40))
+        rdoc = fitz.open()
+        rpg = rdoc.new_page(width=595.28, height=841.89)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        rpg.insert_image(fitz.Rect(10, 10, 585, 830), stream=buf.getvalue())
+        rpg.insert_textbox(
+            fitz.Rect(40, 40, 400, 300),
+            "Reference\nNumber\n\n987654\n321098",
+            fontsize=11,
+            render_mode=3,  # invisible OCR text layer (image-only visual scan!)
+        )
+        rpg.set_rotation(90)
+        rdoc.save(rot_id_path)
+        rdoc.close()
+
+        # Also add an unrelated zero-ID orphan scan to prove it NEVER gets dropped silently
+        orphan_scan = _make_scan_pdf(os.path.join(tmp, "orphan_scan.pdf"), "UNLABELED SITE PHOTO")
+
+        rep = analyze_legal_bundle([
+            {"filename": "idx.pdf", "path": idx_pdf},
+            {"filename": "wp.pdf", "path": wp_pdf},
+            {"filename": "rep_a.pdf", "path": rep_a},
+            {"filename": "rot90_receipt.pdf", "path": rot_id_path},
+            {"filename": "orphan_scan.pdf", "path": orphan_scan},
+        ], use_ai=False, annexure_style="P")
+        assert len(rep["missing_items"]) == 0, f"Rotated 12-digit receipt failed to match row 3: {rep['missing_items']}"
+
+        out_pdf = os.path.join(tmp, "rotated_mixed_out.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            missing_items=rep["missing_items"], skip_duplicates=True,
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+        )
+        manifest = meta["manifest_items"]
+        # Row 2 (P-1), Row 3 (P-2 = rotated scan), E1 (P-3 = orphan scan, needs_review=True) -> 3 unique annexures
+        p2_item = [m for m in manifest if m["annexure_code"] == "ANNEXURE P-2"][0]
+        assert "987654" in p2_item["title"] or p2_item["start_page"] == 4
+        addl_item = [m for m in manifest if m["annexure_code"] == "ANNEXURE P-3"][0]
+        assert addl_item["needs_review"] is True and addl_item["s_no"] == "E1"
+
+        doc = fitz.open(out_pdf)
+        try:
+            _assert_generic_invariants(doc, manifest, expected_annex_count=3)
+            # Confirm rot90 page stamps fall visually inside top-right visible bounds [0..rect.width] x [0..45]
+            rpg_out = doc[p2_item["stamp_page_idx0"]]
+            assert rpg_out.rotation == 90
+            vw, vh = rpg_out.rect.width, rpg_out.rect.height
+            # Map raw word bboxes through rotation_matrix to visual display coordinates
+            found_vis_pn = False
+            found_vis_ax = False
+            for blk in rpg_out.get_text("dict")["blocks"]:
+                for ln in blk.get("lines", []):
+                    line_txt = "".join(sp["text"] for sp in ln.get("spans", []))
+                    r_vis = fitz.Rect(ln["bbox"]) * rpg_out.rotation_matrix
+                    if "Page 3 of 4" in line_txt:
+                        assert 0 <= r_vis.x0 < r_vis.x1 <= vw + 2 and 0 <= r_vis.y0 < r_vis.y1 <= 45, (
+                            f"Page number visually clipped on rot=90 page: {r_vis} vs {vw}x{vh}"
+                        )
+                        found_vis_pn = True
+                    if "ANNEXURE P-2" in line_txt:
+                        assert 0 <= r_vis.x0 < r_vis.x1 <= vw + 2 and 0 <= r_vis.y0 < r_vis.y1 <= 45, (
+                            f"Annexure stamp visually clipped on rot=90 page: {r_vis} vs {vw}x{vh}"
+                        )
+                        found_vis_ax = True
+            assert found_vis_pn and found_vis_ax, f"Missing visual stamps on rot=90 page (pn={found_vis_pn}, ax={found_vis_ax})"
+        finally:
+            doc.close()
+    print("FIXTURE_MIXED_ROTATED_SCAN_STANDALONE_ID_OK")
+
+
 if __name__ == "__main__":
     test_mode_b_auto_index_links_and_toc_sync()
     test_mode_a_numbered_index_strict_toc_and_links()
@@ -867,4 +1141,8 @@ if __name__ == "__main__":
     test_advocate_pleading_vs_annexure_and_manifest_sync()
     test_distinct_annexure_splitting_and_auth_reorder()
     test_audit_strict_id_rotated_scan_and_rti_order()
+    test_extract_reference_ids_unit()
+    test_fixture_civil_commercial_suit()
+    test_fixture_criminal_bail_application()
+    test_fixture_mixed_rotated_scan_standalone_id()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")
