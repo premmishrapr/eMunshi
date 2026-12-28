@@ -1403,6 +1403,230 @@ def extract_filing_metadata(
     }
 
 
+def _extract_address_after_party(block: str, anchor_name: str) -> str:
+    """Extract concise address line(s) near a party name without pulling legal boilerplate."""
+    if not block:
+        return ""
+    lines = [" ".join(ln.split()).strip() for ln in block.splitlines() if ln.strip()]
+    start_idx = 0
+    if anchor_name:
+        toks = [t.lower() for t in anchor_name.split() if len(t) >= 3][:2]
+        for i, ln in enumerate(lines):
+            ll = ln.lower()
+            if toks and any(t in ll for t in toks):
+                start_idx = i
+                break
+    window = " ".join(lines[start_idx : start_idx + 5])
+    m = re.search(
+        r"\b(?:R/o|Residing\s+at|Resident\s+of|Address\s*[:\-]|Office\s+at|At)\s*[:\-]?\s*"
+        r"([^\n;]{8,180}?)(?=\s*(?:\.{2,}|…|\b(?:Through|Mobile|Mob\.?|Phone|Ph\.?|Email|E-mail|Versus|Vs\.?|V/s|Petitioner|Complainant|Plaintiff|Respondent|Accused|Defendant|Advocate)\b|$))",
+        window,
+        re.I,
+    )
+    if m:
+        return " ".join(m.group(1).split()).strip(" ,.;:-")[:180]
+    return ""
+
+
+def extract_efiling_metadata(
+    pages: Sequence[ExtractedPage],
+    manifest_items: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    filing_meta: Optional[Dict[str, Any]] = None,
+    case_type_hint: str = "",
+) -> Dict[str, str]:
+    """
+    Extract structured Indian e-Courts e-Filing 3.0 metadata strictly in memory
+    (zero-retention, zero-PII-logged) from MAIN_PLEADING, MEMO_OF_PARTIES, and INDEX pages.
+    """
+    manifest_items = manifest_items or []
+    filing_meta = filing_meta or {}
+
+    # Identify pages belonging to MAIN_PLEADING, MEMO_OF_PARTIES, INDEX, or AUTHORIZATION (advocate fallback)
+    pleading_texts: List[str] = []
+    memo_texts: List[str] = []
+    index_texts: List[str] = []
+    adv_texts: List[str] = []
+
+    if manifest_items:
+        # Match pages by role from manifest titles/roles when available; also classify page text directly
+        pass
+
+    for pg in pages:
+        if pg.is_duplicate or not (pg.text or "").strip():
+            continue
+        role, _ = classify_text_role(pg.text, pg.source_name)
+        txt = pg.text.strip()
+        if role == "MAIN_PLEADING":
+            pleading_texts.append(txt)
+        elif role == "MEMO_OF_PARTIES":
+            memo_texts.append(txt)
+        elif role == "INDEX":
+            index_texts.append(txt)
+        elif role == "AUTHORIZATION":
+            adv_texts.append(txt)
+
+    # Also allow manifest_items titles/context to pick up pages if role classifier was conservative
+    primary_blob = "\n\n".join(memo_texts + pleading_texts + index_texts)[:16000]
+    if not primary_blob:
+        primary_blob = "\n\n".join((p.text or "") for p in pages[:4] if not p.is_duplicate)[:10000]
+    adv_blob = "\n\n".join(pleading_texts[-2:] + adv_texts)[:6000]
+
+    # Court name & parties (reuse filing_meta when already cleanly parsed)
+    h_court = str(filing_meta.get("court_name") or "").strip()
+    if not h_court:
+        m_ct = re.search(
+            r"(?:BEFORE\s+THE\s+HON'?BLE|IN\s+THE)\s+([^\n]{6,110})",
+            primary_blob,
+            re.I,
+        )
+        if m_ct:
+            h_court = " ".join(m_ct.group(1).split()).strip(" .:-,")[:120]
+
+    pet_name = str(filing_meta.get("petitioner_name") or "").strip()
+    res_name = str(filing_meta.get("respondent_name") or "").strip()
+    if not (pet_name and res_name):
+        p2, r2 = _extract_two_parties(primary_blob, case_title=str(filing_meta.get("case_title") or ""))
+        pet_name = pet_name or p2
+        res_name = res_name or r2
+
+    # Split text strictly at Versus/Vs. so petitioner & respondent addresses/contacts NEVER bleed across!
+    vs_m = re.search(r"\n\s*(?:versus|vs\.?|v/s)\s*\n", primary_blob, re.I)
+    pet_zone = primary_blob[: vs_m.start()] if vs_m else primary_blob[:2600]
+    res_zone = primary_blob[vs_m.end() : vs_m.end() + 2600] if vs_m else ""
+
+    # Clean guard: if _extract_two_parties picked a Mobile/Email line before Versus, pick the real party name line above it
+    if not pet_name or re.search(r"\b(?:mobile|mob\.?|phone|e[\s\-]?mail|address|r/o)\b|@|\d{7,}", pet_name, re.I):
+        pet_lines = [ln.strip() for ln in pet_zone.splitlines() if ln.strip()]
+        for ln in reversed(pet_lines[-6:]):
+            if re.search(r"(?:^|\s)(?:mobile|mob\.?|phone|e[\s\-]?mail|address|before\s+the|in\s+the|hon'?ble)\b|@", ln, re.I):
+                continue
+            cand = re.split(r"\s*(?:,\s*(?:S/o|D/o|W/o|R/o|aged|residing)|\.{2,}|…|\b(?:Petitioner|Complainant|Plaintiff|Appellant|Applicant)\b)", ln, maxsplit=1, flags=re.I)[0]
+            cand = " ".join(cand.split()).strip(" ,.;:-")
+            if len(cand) >= 3 and re.search(r"[A-Za-z]{2,}", cand):
+                pet_name = cand[:80]
+                break
+
+    pet_addr = _extract_address_after_party(pet_zone, pet_name)
+    res_addr = _extract_address_after_party(res_zone, res_name) if res_zone else ""
+
+    mobile_re = re.compile(r"(?:\+91[\s\-]?)?([6-9]\d{9})\b")
+    email_re = re.compile(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
+
+    # Separate advocate block (signature / "Through Counsel" / Vakalatnama) from litigant contact details
+    adv_sec_m = re.search(
+        r"(?:^|\n)\s*(?:filed\s+by|through\s+counsel|counsel\s+for|advocate\s+for|advocate\s*[:\-]|"
+        r"settled\s+by|drawn\s+by|accepted\s+by\s+advocate)([\s\S]{0,700})",
+        adv_blob,
+        re.I,
+    )
+    adv_section = adv_sec_m.group(0) if adv_sec_m else "\n".join(adv_texts)[:2000]
+
+    adv_name = ""
+    if adv_section:
+        m_adv = re.search(
+            r"(?:adv(?:ocate)?\.?\s*[:\-]?\s*|counsel\s*[:\-]\s*|filed\s+by\s*[:\-]?\s*(?:shri|smt|mr|ms|adv\.?)?\s*)"
+            r"([A-Z][A-Za-z.\s]{2,55}?)(?=\s*(?:,|enrol|bar\s+reg|mob|phone|email|chamber|office|\n|$))",
+            adv_section,
+            re.I,
+        )
+        if m_adv:
+            cand_adv = " ".join(m_adv.group(1).split()).strip(" .,-:")
+            if not re.match(r"^(?:for|the|petitioner|complainant|plaintiff|appellant|applicant|respondent|accused)$", cand_adv, re.I):
+                adv_name = cand_adv[:70]
+
+    enroll_no = ""
+    m_enr = re.search(
+        r"\b(?:enrol(?:lment|ment)?\s*(?:no\.?|number|#)?|bar\s*(?:council\s*)?(?:reg\.?|no\.?|id))\s*[:\-]?\s*([A-Z]{1,4}[/\-\s]*\d{2,6}[/\-\s]*\d{2,4})",
+        adv_blob + "\n" + primary_blob,
+        re.I,
+    )
+    if m_enr:
+        enroll_no = " ".join(m_enr.group(1).split()).strip()[:40]
+
+    adv_mob_m = mobile_re.search(adv_section)
+    adv_email_m = email_re.search(adv_section)
+    adv_mobile = adv_mob_m.group(1) if adv_mob_m else ""
+    adv_email = adv_email_m.group(1) if adv_email_m else ""
+
+    pet_mob_m = mobile_re.search(pet_zone)
+    pet_email_m = email_re.search(pet_zone)
+    pet_mobile = pet_mob_m.group(1) if pet_mob_m else ""
+    pet_email = pet_email_m.group(1) if pet_email_m else ""
+    # Avoid duplicating advocate's contact into petitioner contact when petitioner had none in pet_zone
+    if pet_mobile and pet_mobile == adv_mobile and not re.search(r"(?:petitioner|complainant|plaintiff|deponent)", pet_zone, re.I):
+        pet_mobile = ""
+    if pet_email and pet_email == adv_email and not re.search(r"(?:petitioner|complainant|plaintiff|deponent)", pet_zone, re.I):
+        pet_email = ""
+
+    # Acts & Sections (generic Indian statutes + BNS/BNSS/BSA/IPC/CrPC/NI/CPC/CPA/HMA/Article 226/32)
+    acts_found: List[str] = []
+    seen_acts: set[str] = set()
+    act_pats = (
+        re.compile(r"\b(?:section|sec\.?|u/s)\s*\d{1,4}(?:\([a-z0-9]+\))?(?:\s*(?:of\s+the\s+|read\s+with\s+|r/w\s+|,\s*)?(?:bnss|bns|bsa|ipc|cr\.?p\.?c\.?|iea|cpc|ni\s*act|negotiable\s+instruments?\s+act|consumer\s+protection\s+act|arbitration\s+(?:and\s+conciliation\s+)?act|hindu\s+marriage\s+act|specific\s+relief\s+act|limitation\s+act|domestic\s+violence\s+act|it\s+act)(?:,?\s*\d{4})?)?", re.I),
+        re.compile(r"\barticle\s*(?:226|227|32|136|142)(?:\s*(?:of\s+the\s+)?constitution\s+of\s+india)?", re.I),
+        re.compile(r"\border\s+(?:\d{1,2}|[ivx]+)\s+rule\s+\d{1,2}(?:\s*(?:&|and)\s*\d{1,2})?(?:\s*cpc)?", re.I),
+    )
+    for pat in act_pats:
+        for m in pat.finditer(primary_blob[:8000]):
+            val = " ".join(m.group(0).split()).strip(" .,-;:")
+            low = val.lower()
+            if len(val) >= 6 and low not in seen_acts:
+                seen_acts.add(low)
+                acts_found.append(val)
+            if len(acts_found) >= 6:
+                break
+    acts_sections = "; ".join(acts_found)[:240]
+
+    # Subject
+    subject = ""
+    m_sub = re.search(
+        r"(?:^|\n)\s*(?:sub(?:ject)?|in\s+the\s+matter\s+of)\s*[:\-–—]?\s*([^\n]{6,220})",
+        primary_blob,
+        re.I,
+    )
+    if m_sub:
+        subject = " ".join(m_sub.group(1).split()).strip(" .:-")[:200]
+    elif filing_meta.get("case_title"):
+        subject = str(filing_meta["case_title"])[:200]
+
+    # Prayer summary
+    prayer_summary = ""
+    m_pr = re.search(
+        r"(?:^|\n)\s*prayer(?:\s*/\s*relief\s+sought|\s+clause)?\s*[:\-–—]?\s*\n([\s\S]{10,480})",
+        primary_blob,
+        re.I,
+    )
+    if m_pr:
+        pr_raw = m_pr.group(1)
+        pr_stop = re.search(r"(?:^|\n)\s*(?:list\s+of\s+enclosures|enclosures?|verification|place\s*:|date\s*:|petitioner\s+through|filed\s+by\b|drawn\s+by\b|settled\s+by\b|through\s+counsel\b|adv\.?\s+|sd/[-–]?)", pr_raw, re.I)
+        if pr_stop:
+            pr_raw = pr_raw[: pr_stop.start()]
+        prayer_summary = " ".join(pr_raw.split()).strip()[:360]
+
+    case_type = (case_type_hint or str(filing_meta.get("doc_type") or "")).strip()[:80]
+    if not case_type:
+        case_type = detect_case_type(primary_blob).get("label", "")[:80]
+
+    return {
+        "petitioner_name": pet_name[:80],
+        "petitioner_address": pet_addr[:180],
+        "petitioner_mobile": pet_mobile[:15],
+        "petitioner_email": pet_email[:90],
+        "respondent_name": res_name[:80],
+        "respondent_address": res_addr[:180],
+        "court_name": h_court[:120],
+        "case_type": case_type[:80],
+        "acts_sections": acts_sections[:240],
+        "subject": subject[:200],
+        "prayer_summary": prayer_summary[:360],
+        "advocate_name": adv_name[:70],
+        "advocate_mobile": adv_mobile[:15],
+        "advocate_email": adv_email[:90],
+        "enrollment_no": enroll_no[:40],
+    }
+
+
 def extract_missing_enclosures(
     ordered_groups: List[DocumentGroup],
 ) -> List[Dict[str, str]]:
@@ -2315,12 +2539,20 @@ def analyze_legal_bundle(
             "is_extra": g.is_extra,
         })
 
+    efiling_metadata = extract_efiling_metadata(
+        pages,
+        items_out,
+        filing_meta=filing_meta,
+        case_type_hint=detected_case.get("label", ""),
+    )
+
     return {
         "mode": mode,
         "ai_used": ai_used,
         "court_name": court_name,
         "case_title": case_title,
         "filing_meta": filing_meta,
+        "efiling_metadata": efiling_metadata,
         "compliance": compliance,
         "detected_case_type": detected_case,
         "case_checklist": case_checklist,

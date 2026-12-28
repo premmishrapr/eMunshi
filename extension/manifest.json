@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "eMunshi e-Courts Auto-Fill",
+  "version": "1.0.0",
+  "description": "Privacy-first 1-click auto-fill helper strictly for filing.ecourts.gov.in/pdedev/ using your eMunshi filing payload. Never stores passwords or auto-submits.",
+  "permissions": [
+    "clipboardRead",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://filing.ecourts.gov.in/pdedev/*",
+    "https://filing.ecourts.gov.in/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "eMunshi Auto-Fill"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://filing.ecourts.gov.in/pdedev/*",
+        "https://filing.ecourts.gov.in/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1202,7 +1202,7 @@ def _build_filing_checklist_text(meta: Dict[str, str], entries: List[Dict[str, A
     lines: List[str] = [
         "============================================================",
         "eCourts e-Filing Ready Kit — Preparation Checklist",
-        "Official Portal: https://efiling.ecourts.gov.in/",
+        "Official Portal: https://filing.ecourts.gov.in/pdedev/",
         "============================================================",
         "",
         "PRIVACY NOTE: Never share eCourts passwords, OTPs, or CAPTCHAs.",

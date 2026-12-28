@@ -605,6 +605,7 @@
     let resumeState = null; // { startFileIdx, startPageIdx, lastLabel }
     let lastCompliance = null;
     let lastFilingMeta = null;
+    let lastEfilingMetadata = null;
     let lastCaseChecklist = null;
     let pendingRemoveUids = new Set();
     let pendingRotateMap = {};
@@ -751,6 +752,7 @@
           <div class="em-primary-actions">
             <button id="emPreviewBtn" class="btn btn-secondary btn-lg" type="button" disabled>${escHtml(L("previewBtn"))}</button>
             <button id="emDownloadBtn" class="btn btn-primary btn-lg" type="button" disabled>${escHtml(L("downloadBtn"))}</button>
+            <button id="emAutoFillBtn" class="btn btn-secondary btn-lg" type="button">⚡ File on e-Courts (Auto-Fill)</button>
             <button id="emOpenKitBtn" class="btn btn-secondary btn-lg" type="button">${window.eMunshiLang === "hi" ? "📋 ई-फाइलिंग रेडी किट →" : "📋 e-Filing Ready Kit →"}</button>
           </div>
           <div id="emDownloadHint" class="em-dl-hint hidden" role="status" aria-live="polite"></div>
@@ -830,6 +832,7 @@
                 <p class="field-hint" id="emPreviewSub">${escHtml(L("previewSub"))}</p>
               </div>
               <div class="inline-actions" style="margin:0;">
+                <button id="emAutoFillBtn2" class="btn btn-secondary" type="button">⚡ Auto-Fill e-Courts</button>
                 <button id="emOpenKitBtn2" class="btn btn-secondary" type="button">${window.eMunshiLang === "hi" ? "📋 रेडी किट →" : "📋 Ready Kit →"}</button>
                 <button id="emDownloadBtn2" class="btn btn-primary" type="button">${escHtml(L("downloadBtn2"))}</button>
               </div>
@@ -864,6 +867,66 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="emBmModalCancel">${escHtml(L("bmModalCancel"))}</button>
                 <button type="button" class="btn btn-primary btn-sm" id="emBmModalSave">${escHtml(L("bmModalSave"))}</button>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- e-Filing Data Review & Auto-Fill Modal -->
+        <div id="emAutoFillModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="emAfModalTitle">
+          <div class="modal-backdrop" id="emAfModalBackdrop"></div>
+          <div class="modal-dialog em-modal-lg em-af-dialog">
+            <div class="modal-header">
+              <div>
+                <h3 id="emAfModalTitle">⚡ e-Filing Data Review &amp; Auto-Fill</h3>
+                <p class="field-hint" id="emAfModalSub">Review or edit extracted details before copying to filing.ecourts.gov.in/pdedev/. Zero data stored.</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="emAfModalClose" aria-label="Close">✕</button>
+            </div>
+            <div class="em-af-body" id="emAfFieldsWrap">
+              <div class="em-af-notice hidden" id="emAfHintNote"></div>
+              <div class="em-af-grid">
+                ${[
+                  ["petitioner_name", "Petitioner / Complainant Name", "text"],
+                  ["respondent_name", "Respondent / Accused Name", "text"],
+                  ["petitioner_address", "Petitioner Address", "text"],
+                  ["respondent_address", "Respondent Address", "text"],
+                  ["petitioner_mobile", "Petitioner Mobile", "text"],
+                  ["petitioner_email", "Petitioner Email", "text"],
+                  ["court_name", "Court / Tribunal Name", "text"],
+                  ["case_type", "Case Type", "text"],
+                  ["acts_sections", "Acts & Sections", "text"],
+                  ["subject", "Subject / Brief Cause of Action", "text"],
+                  ["prayer_summary", "Prayer Summary", "textarea"],
+                  ["advocate_name", "Advocate Name", "text"],
+                  ["advocate_mobile", "Advocate Mobile", "text"],
+                  ["advocate_email", "Advocate Email", "text"],
+                  ["enrollment_no", "Bar Enrollment No.", "text"],
+                ].map(([key, label, kind]) => `
+                  <div class="em-af-field${kind === "textarea" ? " full" : ""}">
+                    <label class="field-label" for="emAf_${key}">${escHtml(label)}</label>
+                    <div class="em-af-row">
+                      ${kind === "textarea"
+                        ? `<textarea id="emAf_${key}" class="text-input text-sm" rows="2" data-af-key="${key}"></textarea>`
+                        : `<input id="emAf_${key}" class="text-input text-sm" type="text" data-af-key="${key}" />`}
+                      <button type="button" class="btn btn-secondary btn-sm em-af-copy" data-af-copy="emAf_${key}">Copy</button>
+                    </div>
+                  </div>
+                `).join("")}
+              </div>
+              <div class="em-af-ext-note">
+                Want 1-click auto-fill inside e-Courts?
+                <button type="button" class="footer-link-btn" id="emAfExtHelpToggle">Install the free eMunshi Chrome Extension.</button>
+                <div id="emAfExtHelp" class="em-af-ext-help hidden">
+                  <strong>3-step setup (Manifest V3, zero backend):</strong>
+                  1) Open <code>chrome://extensions</code> → toggle <strong>Developer mode</strong> ON.<br/>
+                  2) Click <strong>Load unpacked</strong> → select the <code>extension/</code> folder inside eMunshi.<br/>
+                  3) After logging in to <code>filing.ecourts.gov.in/pdedev/</code>, click <strong>⚡ eMunshi Auto-Fill</strong> at the bottom-right.
+                </div>
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary btn-sm" id="emAfModalCancel">Close</button>
+              <button type="button" class="btn btn-primary btn-sm" id="emAfCopyAndOpen">Copy Payload &amp; Open e-Filing 3.0 ↗</button>
             </div>
           </div>
         </div>
@@ -2109,6 +2172,7 @@
       if ($("emDetectedProfilePill")) $("emDetectedProfilePill").classList.add("hidden");
       lastCompliance = null;
       lastFilingMeta = null;
+      lastEfilingMetadata = null;
       lastCaseChecklist = null;
       pendingRemoveUids = new Set();
       pendingRotateMap = {};
@@ -2799,6 +2863,7 @@
       renderHomeSortReport(data, "");
       if (data.compliance) renderCompliancePanel(data.compliance);
       if (data.filing_meta) renderQuickCopyBox(data.filing_meta);
+      if (data.efiling_metadata) lastEfilingMetadata = data.efiling_metadata;
       if (data.case_checklist) renderQuickBundleChecklist(data.case_checklist);
 
       // Step 2: Reuse job_id with zero file re-upload
@@ -3017,6 +3082,116 @@
     const openKit = () => window.dispatchEvent(new CustomEvent("emunshi:openkit"));
     if ($("emOpenKitBtn")) $("emOpenKitBtn").addEventListener("click", openKit);
     if ($("emOpenKitBtn2")) $("emOpenKitBtn2").addEventListener("click", openKit);
+
+    // ---------- e-Filing Data Review & Auto-Fill Modal ----------
+    const AF_KEYS = [
+      "petitioner_name", "petitioner_address", "petitioner_mobile", "petitioner_email",
+      "respondent_name", "respondent_address",
+      "court_name", "case_type", "acts_sections", "subject", "prayer_summary",
+      "advocate_name", "advocate_mobile", "advocate_email", "enrollment_no",
+    ];
+    function populateAutoFillModal(meta, hintText) {
+      const src = meta || {};
+      const fm = lastFilingMeta || {};
+      AF_KEYS.forEach((k) => {
+        const el = $(`emAf_${k}`);
+        if (!el) return;
+        let val = src[k] || "";
+        if (!val && fm[k]) val = fm[k];
+        el.value = val;
+      });
+      const hint = $("emAfHintNote");
+      if (hint) {
+        if (hintText) { hint.textContent = hintText; hint.classList.remove("hidden"); }
+        else hint.classList.add("hidden");
+      }
+      $("emAutoFillModal").classList.remove("hidden");
+    }
+    function closeAutoFillModal() {
+      $("emAutoFillModal").classList.add("hidden");
+    }
+    async function openAutoFillReview() {
+      if (lastEfilingMetadata) {
+        populateAutoFillModal(lastEfilingMetadata, "");
+        return;
+      }
+      // If files are loaded and Auto-Sort hasn't run yet, offer instant extraction via /api/legal-sort/analyze
+      if (filesList.length > 0 && filesList.length <= 30) {
+        try {
+          setStatus("Extracting structured e-Courts metadata…", "info");
+          const form = new FormData();
+          form.append("use_ai", "true");
+          form.append("annexure_style", ($("emAnnexPrefix") && $("emAnnexPrefix").value === "A") ? "alpha" : "P");
+          form.append("case_profile", ($("emQuickBundleSelect") && $("emQuickBundleSelect").value) || "");
+          filesList.forEach((f) => {
+            const uploadName = f.isPdf ? f.name : f.name.replace(/\.[^.]+$/, "") + ".jpg";
+            const mime = f.isPdf ? "application/pdf" : "image/jpeg";
+            form.append("files", new Blob([f.bytes], { type: mime }), uploadName);
+          });
+          const res = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/analyze`, { method: "POST", body: form });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.efiling_metadata) lastEfilingMetadata = data.efiling_metadata;
+            if (data.filing_meta) renderQuickCopyBox(data.filing_meta);
+            if (data.compliance) renderCompliancePanel(data.compliance);
+            if (data.case_checklist) renderQuickBundleChecklist(data.case_checklist);
+            setStatus("Extracted e-Courts details. Review & click 'Copy Payload & Open e-Filing 3.0'.", "ok");
+            populateAutoFillModal(lastEfilingMetadata || {}, "");
+            return;
+          }
+        } catch (_) {}
+      }
+      populateAutoFillModal(lastFilingMeta || {}, "Tip: Upload PDFs and run Auto-Sort to extract fields automatically, or edit fields manually below.");
+    }
+    if ($("emAutoFillBtn")) $("emAutoFillBtn").addEventListener("click", openAutoFillReview);
+    if ($("emAutoFillBtn2")) $("emAutoFillBtn2").addEventListener("click", openAutoFillReview);
+    if ($("emAfModalClose")) $("emAfModalClose").addEventListener("click", closeAutoFillModal);
+    if ($("emAfModalCancel")) $("emAfModalCancel").addEventListener("click", closeAutoFillModal);
+    if ($("emAfModalBackdrop")) $("emAfModalBackdrop").addEventListener("click", closeAutoFillModal);
+    if ($("emAfExtHelpToggle")) $("emAfExtHelpToggle").addEventListener("click", () => {
+      const h = $("emAfExtHelp");
+      if (h) h.classList.toggle("hidden");
+    });
+    panel.querySelectorAll(".em-af-copy").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tgt = $(btn.dataset.afCopy);
+        copyTextWithFeedback(tgt ? tgt.value : "", btn);
+      });
+    });
+    if ($("emAfCopyAndOpen")) $("emAfCopyAndOpen").addEventListener("click", () => {
+      const fields = {};
+      AF_KEYS.forEach((k) => {
+        const el = $(`emAf_${k}`);
+        fields[k] = el ? el.value.trim() : "";
+      });
+      const payload = JSON.stringify({
+        __type: "__EMUNSHI_EFILING_V1__",
+        version: 1,
+        exported_at: new Date().toISOString(),
+        fields,
+      }, null, 2);
+      const done = () => {
+        setStatus("Copied __EMUNSHI_EFILING_V1__ payload to clipboard & opened filing.ecourts.gov.in/pdedev/.", "ok");
+        const btn = $("emAfCopyAndOpen");
+        if (btn) {
+          const old = btn.textContent;
+          btn.textContent = "Copied & Opened ✓";
+          setTimeout(() => { btn.textContent = old; }, 2000);
+        }
+        window.open("https://filing.ecourts.gov.in/pdedev/", "_blank", "noopener,noreferrer");
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(payload).then(done).catch(done);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = payload;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (_) {}
+        ta.remove();
+        done();
+      }
+    });
   }
 
   if (document.readyState === "loading") {
