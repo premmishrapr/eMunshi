@@ -36,6 +36,73 @@
     nclt: { labelEn: "NCLT / Tribunals — 25 MB", labelHi: "NCLT / न्यायाधिकरण — 25 MB", maxMb: 25 },
   };
 
+  // Mirrors backend/court_taxonomy.py CASE_TYPE_PROFILES for instant local bundle checklist feedback
+  const CASE_PROFILES = {
+    sec_138_ni: { label: "Sec 138 NI Act", prefix: "P", items: [
+      { label: "Complaint u/s 138 NI Act", kw: ["138", "ni act", "complaint"] },
+      { label: "Dishonoured Cheque", kw: ["cheque", "check"] },
+      { label: "Bank Return Memo", kw: ["return memo", "memo", "funds insufficient"] },
+      { label: "Legal Demand Notice", kw: ["demand notice", "legal notice", "notice"] },
+      { label: "Speed Post Receipt / Tracking", kw: ["speed post", "postal", "tracking", "india post"] },
+      { label: "Evidence Affidavit", kw: ["affidavit", "evidence"] },
+    ]},
+    bail_application: { label: "Regular Bail", prefix: "P", items: [
+      { label: "Bail Application", kw: ["bail"] },
+      { label: "Memo of Parties", kw: ["memo of parties", "parties"] },
+      { label: "Copy of FIR", kw: ["fir", "first information"] },
+      { label: "Custody Certificate", kw: ["custody", "nominal roll"] },
+      { label: "MLC / Medical Record", kw: ["mlc", "medical", "hospital"] },
+      { label: "Vakalatnama", kw: ["vakalat"] },
+    ]},
+    civil_suit: { label: "Civil Suit", prefix: "P", items: [
+      { label: "Plaint", kw: ["plaint", "suit"] },
+      { label: "Memo of Parties", kw: ["memo of parties", "parties"] },
+      { label: "Supporting Affidavit", kw: ["affidavit", "verification"] },
+      { label: "List of Documents", kw: ["list of documents"] },
+      { label: "Vakalatnama", kw: ["vakalat"] },
+    ]},
+    commercial_suit: { label: "Commercial Suit", prefix: "P", items: [
+      { label: "Commercial Plaint", kw: ["plaint", "commercial"] },
+      { label: "Statement of Truth", kw: ["statement of truth"] },
+      { label: "Memo of Parties", kw: ["memo of parties", "parties"] },
+      { label: "Tax Invoice / Agreement", kw: ["invoice", "agreement", "contract"] },
+      { label: "Vakalatnama", kw: ["vakalat"] },
+    ]},
+    high_court_writ: { label: "High Court Writ", prefix: "P", items: [
+      { label: "Urgency Application", kw: ["urgent", "urgency"] },
+      { label: "Synopsis & List of Dates", kw: ["synopsis", "list of dates"] },
+      { label: "Memo of Parties", kw: ["memo of parties", "parties"] },
+      { label: "Writ Petition", kw: ["writ", "petition"] },
+      { label: "Supporting Affidavit", kw: ["affidavit"] },
+      { label: "Vakalatnama", kw: ["vakalat"] },
+    ]},
+    consumer_complaint: { label: "Consumer / e-Jagriti", prefix: "A", items: [
+      { label: "Consumer Complaint", kw: ["consumer", "complaint"] },
+      { label: "Memo of Parties", kw: ["memo of parties", "parties"] },
+      { label: "Supporting Affidavit", kw: ["affidavit"] },
+      { label: "Invoice / Payment Receipt", kw: ["invoice", "receipt", "agreement"] },
+      { label: "Legal Notice", kw: ["notice"] },
+    ]},
+    family_matter: { label: "Family Matter", prefix: "P", items: [
+      { label: "Family / Matrimonial Petition", kw: ["divorce", "maintenance", "dv", "domestic violence", "petition"] },
+      { label: "Memo of Parties", kw: ["memo of parties", "parties"] },
+      { label: "Income & Assets Affidavit", kw: ["income", "assets"] },
+      { label: "Marriage Certificate / ID Proof", kw: ["marriage", "aadhaar", "pan"] },
+      { label: "Vakalatnama", kw: ["vakalat"] },
+    ]},
+    pgc_rti: { label: "PGC / RTI", prefix: "A", items: [
+      { label: "Formal Complaint / Representation", kw: ["complaint", "representation"] },
+      { label: "Letter of Authorization", kw: ["authorization", "authorisation", "authority"] },
+      { label: "Grievance / RTI Record", kw: ["grievance", "rti", "atr", "action taken"] },
+    ]},
+    arbitration: { label: "Arbitration", prefix: "C", items: [
+      { label: "Statement of Claim", kw: ["claim", "arbitration"] },
+      { label: "Arbitration Agreement", kw: ["agreement", "contract"] },
+      { label: "Invocation Notice", kw: ["notice", "invocation"] },
+      { label: "Affidavit / Statement of Truth", kw: ["affidavit", "statement of truth"] },
+    ]},
+  };
+
   const TEXTS = {
     en: {
       badge: "⚡ Instant Local Engine · AI Vision · Deskew · Redact",
@@ -538,6 +605,7 @@
     let resumeState = null; // { startFileIdx, startPageIdx, lastLabel }
     let lastCompliance = null;
     let lastFilingMeta = null;
+    let lastCaseChecklist = null;
     let pendingRemoveUids = new Set();
     let pendingRotateMap = {};
 
@@ -632,11 +700,19 @@
             </label>
             <label class="toggle-card">
               <input id="emOptOcr" type="checkbox" />
-              <div><div class="toggle-title" id="emOptOcrTitle">Make PDF Searchable (OCR)</div><div class="toggle-sub">Adds invisible text layer to scans if Tesseract is available</div></div>
+              <div><div class="toggle-title" id="emOptOcrTitle">Make PDF Searchable (OCR)</div><div class="toggle-sub">English + Hindi (Devanagari) with graceful fallback</div></div>
             </label>
             <label class="toggle-card">
               <input id="emOptStampAnnex" type="checkbox" />
               <div><div class="toggle-title">Stamp All Annexures</div><div class="toggle-sub">Sequential top-right stamp on each annexure start page</div></div>
+            </label>
+            <label class="toggle-card">
+              <input id="emOptTrueCopy" type="checkbox" />
+              <div><div class="toggle-title">Stamp &lsquo;TRUE COPY&rsquo; on Annexures</div><div class="toggle-sub">Applies only on Annexure pages, never Core Pleadings</div></div>
+            </label>
+            <label class="toggle-card">
+              <input id="emOptFillPlaceDate" type="checkbox" />
+              <div><div class="toggle-title">Auto-Fill Place &amp; Today&rsquo;s Date</div><div class="toggle-sub">Fills Place &amp; DD/MM/YYYY on generated Index footer</div></div>
             </label>
           </div>
 
@@ -645,11 +721,32 @@
             <select id="emAnnexPrefix" class="select-input select-sm" style="width:auto;">
               <option value="P">ANNEXURE P-1, P-2…</option>
               <option value="R">ANNEXURE R-1, R-2…</option>
+              <option value="C">ANNEXURE C-1, C-2…</option>
               <option value="A">Keep Index Labels</option>
             </select>
+            <select id="emTrueCopyStyle" class="select-input select-sm" style="width:auto;" title="TRUE COPY stamp style">
+              <option value="corner">TRUE COPY: Corner</option>
+              <option value="diagonal">TRUE COPY: Diagonal</option>
+            </select>
+            <select id="emOcrLang" class="select-input select-sm" style="width:auto;" title="OCR language mode">
+              <option value="eng+hin">OCR: Eng + हिंदी</option>
+              <option value="eng">OCR: English only</option>
+            </select>
+            <input id="emBatesPrefix" class="text-input text-sm em-bates-input" type="text" maxlength="12" placeholder="Bates Prefix (e.g., P-, ARB-)" title="Leave blank for standard Page X of M" />
+            <input id="emIndexPlace" class="text-input text-sm em-place-input" type="text" maxlength="40" value="Delhi" placeholder="Index Place" title="Place for generated Index footer" />
             <button type="button" class="btn btn-secondary btn-sm" id="emStampPreviewBtn" title="Apply sequential annexure stamps inside Preview">Stamp Preview Annexures</button>
             <input id="emCaseHeader" class="text-input text-sm em-case-header-input" type="text" maxlength="64" placeholder="Optional Case No. Header (e.g., CS (Comm) 124/2026)" />
           </div>
+
+          <div class="em-quick-bundle-bar">
+            <label class="field-hint" for="emQuickBundleSelect"><strong>Quick Bundle Check:</strong></label>
+            <select id="emQuickBundleSelect" class="select-input select-sm" style="width:auto;min-width:190px;">
+              <option value="">Auto-Detect Case Type</option>
+              ${Object.entries(CASE_PROFILES).map(([id, prof]) => `<option value="${id}">${escHtml(prof.label)}</option>`).join("")}
+            </select>
+            <span id="emDetectedProfilePill" class="em-size-pill hidden"></span>
+          </div>
+          <div id="emChecklistPanel" class="em-checklist-panel hidden" aria-live="polite"></div>
 
           <div class="em-primary-actions">
             <button id="emPreviewBtn" class="btn btn-secondary btn-lg" type="button" disabled>${escHtml(L("previewBtn"))}</button>
@@ -1015,18 +1112,89 @@
       });
     }
 
+    function renderQuickBundleChecklist(serverChecklist) {
+      const box = $("emChecklistPanel");
+      const pill = $("emDetectedProfilePill");
+      if (!box) return;
+      if (serverChecklist && Array.isArray(serverChecklist.present_items)) {
+        lastCaseChecklist = serverChecklist;
+      }
+      const chosenId = ($("emQuickBundleSelect") && $("emQuickBundleSelect").value) || "";
+      if (!filesList.length && !serverChecklist) {
+        box.classList.add("hidden");
+        if (pill) pill.classList.add("hidden");
+        return;
+      }
+
+      if (serverChecklist && (!chosenId || chosenId === serverChecklist.profile_id)) {
+        if (pill) {
+          pill.textContent = `${serverChecklist.label} · Default ${serverChecklist.default_prefix}-`;
+          pill.classList.remove("hidden");
+        }
+        const chips = [
+          ...serverChecklist.present_items.map((it) => `<span class="em-chk-chip ok">✓ ${escHtml(it.label)}</span>`),
+          ...serverChecklist.missing_items.map((it) => `<span class="em-chk-chip miss">⚠ ${escHtml(it.label)} missing</span>`),
+        ];
+        box.innerHTML = `<div class="em-chk-head"><strong>${escHtml(serverChecklist.label)} Checklist</strong><span class="field-hint">${serverChecklist.missing_items.length ? `${serverChecklist.missing_items.length} typically missing` : "All key docs present ✓"}</span></div><div class="em-chk-list">${chips.join("")}</div>`;
+        box.classList.remove("hidden");
+        return;
+      }
+
+      if (!chosenId) {
+        box.classList.add("hidden");
+        if (pill) pill.classList.add("hidden");
+        return;
+      }
+      const prof = CASE_PROFILES[chosenId];
+      if (!prof) return;
+      if (pill) {
+        pill.textContent = `${prof.label} · Default ${prof.prefix}-`;
+        pill.classList.remove("hidden");
+      }
+      const hay = filesList.map((f) => `${f.name || ""} ${f.bookmarkTitle || ""} ${Object.values(f.pageBookmarks || {}).join(" ")}`).join(" ").toLowerCase();
+      const chips = prof.items.map((it) => {
+        const hit = it.kw.some((k) => hay.includes(k));
+        return `<span class="em-chk-chip ${hit ? "ok" : "miss"}">${hit ? "✓" : "⚠"} ${escHtml(it.label)}${hit ? "" : " missing"}</span>`;
+      });
+      const missCnt = prof.items.filter((it) => !it.kw.some((k) => hay.includes(k))).length;
+      box.innerHTML = `<div class="em-chk-head"><strong>${escHtml(prof.label)} Checklist (Local Preview)</strong><span class="field-hint">${missCnt ? `${missCnt} typically missing` : "All key docs present ✓"}</span></div><div class="em-chk-list">${chips.join("")}</div>`;
+      box.classList.remove("hidden");
+    }
+
+    function nextUniqueAnnexureLabel() {
+      const rawPfx = ($("emAnnexPrefix") && $("emAnnexPrefix").value) || "P";
+      const pfx = rawPfx === "R" ? "R" : (rawPfx === "C" ? "C" : "P");
+      const used = new Set();
+      pagesList.forEach((pg) => {
+        if (pg.annexure) used.add(pg.annexure.toUpperCase().trim());
+      });
+      filesList.forEach((f) => {
+        Object.values(f.pageAnnexures || {}).forEach((a) => {
+          if (a) used.add(String(a).toUpperCase().trim());
+        });
+      });
+      let n = 1;
+      while (used.has(`ANNEXURE ${pfx}-${n}`)) n++;
+      return `ANNEXURE ${pfx}-${n}`;
+    }
+
+    function isCorePleadingTitle(txt) {
+      const t = String(txt || "").toLowerCase();
+      return /\b(index|urgency|urgent application|memo of parties|court fee|filing memo|list of dates|synopsis|list of documents|list of witnesses|plaint|petition|complaint|appeal|revision|written statement|replication|rejoinder|affidavit|verification|statement of truth|vakalat|authorization|authorisation|board resolution|power of attorney|process fee|advance service)\b/.test(t);
+    }
+
     function applyBulkAnnexureStampsInPreview() {
       if (!filesList.length) return;
       if (!pagesList.length || pagesDirty) syncPagesFromFiles();
       const prefix = ($("emAnnexPrefix") && $("emAnnexPrefix").value) || "P";
-      const safePrefix = prefix === "R" ? "R" : "P";
+      const safePrefix = prefix === "R" ? "R" : (prefix === "C" ? "C" : "P");
       let seq = 0;
       const seenFiles = new Set();
       pagesList.forEach((p) => {
         if (seenFiles.has(p.file.id)) return;
         seenFiles.add(p.file.id);
         const titleLow = `${p.bookmark || ""} ${p.file.name || ""}`.toLowerCase();
-        if (/\b(index|urgency|urgent application|memo of parties|court fee|list of dates|synopsis|plaint|petition|complaint|appeal|application|affidavit|verification|vakalat|process fee)\b/.test(titleLow)) return;
+        if (isCorePleadingTitle(titleLow)) return;
         seq++;
         const lbl = `ANNEXURE ${safePrefix}-${seq}`;
         p.annexure = lbl;
@@ -1036,7 +1204,7 @@
       });
       $("emPreviewWrap").classList.remove("hidden");
       renderPageGrid();
-      setStatus(seq ? `Stamped ${seq} annexure start page(s) as ANNEXURE ${safePrefix}-1 … ${safePrefix}-${seq} in Preview.` : "No annexure files detected (skipped Index/Pleading/Affidavit/Vakalatnama).", "ok");
+      setStatus(seq ? `Stamped ${seq} annexure start page(s) as ANNEXURE ${safePrefix}-1 … ${safePrefix}-${seq} in Preview.` : "No annexure files detected (skipped Core Pleadings).", "ok");
     }
 
     function setStatus(msg, type) {
@@ -1662,7 +1830,7 @@
 
       pagesList.forEach((p, idx) => {
         const card = document.createElement("div");
-        card.className = "em-page-card";
+        card.className = `em-page-card${p.splitAnnexure ? " em-annex-split-start" : ""}`;
         card.draggable = true;
         card.dataset.idx = String(idx);
         card.dataset.uid = p.uid;
@@ -1697,6 +1865,7 @@
             <span class="em-angle-badge${Math.abs(p.deskewAngle) >= 0.1 ? " tilted" : ""}" title="Reset tilt to 0°" style="cursor:pointer;">${formatAngle(p.deskewAngle)}</span>
             <button class="em-deskew-btn" type="button" data-act="tilt-right" title="Tilt +1°">+1°</button>
           </div>
+          <button class="em-split-btn" type="button" data-act="split-annex" title="Split this page into a new standalone Annexure">✂ Split into New Annexure</button>
         `;
 
         card.addEventListener("dragstart", (e) => { dragFromIdx = idx; card.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; });
@@ -1721,6 +1890,20 @@
         card.querySelector('[data-act="del"]').addEventListener("click", () => { pagesList.splice(idx, 1); renderPageGrid(); });
         card.querySelector('[data-act="bm"]').addEventListener("click", () => openBmModal(p.uid));
         card.querySelector('[data-act="redact"]').addEventListener("click", () => openRedactModal(p.uid));
+        card.querySelector('[data-act="split-annex"]').addEventListener("click", () => {
+          const lbl = nextUniqueAnnexureLabel();
+          p.annexure = lbl;
+          p.splitAnnexure = true;
+          if (!p.bookmark || !p.bookmark.toUpperCase().includes("ANNEXURE")) {
+            p.bookmark = `${lbl}: ${p.bookmark && p.bookmark.trim() ? p.bookmark.trim() : "Document"}`;
+          }
+          if (!p.file.pageAnnexures) p.file.pageAnnexures = {};
+          if (!p.file.pageBookmarks) p.file.pageBookmarks = {};
+          p.file.pageAnnexures[p.pageIndexInFile] = lbl;
+          p.file.pageBookmarks[p.pageIndexInFile] = p.bookmark;
+          renderPageGrid();
+          setStatus(`Split Page ${idx + 1} into standalone ${lbl} (bookmark + stamp synced). Uncheck Auto-Sort to export exact manual split order.`, "ok");
+        });
         card.querySelector(".em-bm-slot").addEventListener("click", () => openBmModal(p.uid));
 
         grid.appendChild(card);
@@ -1912,8 +2095,11 @@
       if ($("emSortReport")) $("emSortReport").classList.add("hidden");
       if ($("emCompliancePanel")) $("emCompliancePanel").classList.add("hidden");
       if ($("emQuickCopyBox")) $("emQuickCopyBox").classList.add("hidden");
+      if ($("emChecklistPanel")) $("emChecklistPanel").classList.add("hidden");
+      if ($("emDetectedProfilePill")) $("emDetectedProfilePill").classList.add("hidden");
       lastCompliance = null;
       lastFilingMeta = null;
+      lastCaseChecklist = null;
       pendingRemoveUids = new Set();
       pendingRotateMap = {};
       setDownloadBtnState("idle", "");
@@ -1976,6 +2162,7 @@
 
       if (newlyAdded.length > 0) pagesDirty = true;
       renderFileList();
+      renderQuickBundleChecklist(null);
       if (newlyAdded.length > 0 && !$("emPreviewWrap").classList.contains("hidden")) { syncPagesFromFiles(); renderPageGrid(); }
       if (errors.length) setStatus(`Added ${newlyAdded.length} file(s). Failed: ${errors.join("; ")}`, "err");
       else if (skippedDup > 0 && !newlyAdded.length) setStatus(`Skipped ${skippedDup} duplicate file(s).`, "info");
@@ -2010,6 +2197,11 @@
       const { PDFDocument, StandardFonts, rgb, degrees } = window.PDFLib;
       const comp = (opts && opts.compress) || null;
       const caseHeader = toWinAnsiSafe((opts && opts.caseHeader) || "").slice(0, 64);
+      const wantTrueCopy = Boolean(opts && opts.stampTrueCopy);
+      const trueCopyStyle = (opts && opts.trueCopyStyle) || "corner";
+      const batesPrefix = String((opts && opts.batesPrefix) || "").replace(/[^A-Za-z0-9\-_]/g, "").slice(0, 12);
+      const fillPlaceDate = Boolean(opts && opts.fillPlaceDate);
+      const indexPlace = toWinAnsiSafe((opts && opts.indexPlace) || "Delhi").slice(0, 40) || "Delhi";
       const outPdf = await PDFDocument.create();
       const fontBold = await outPdf.embedFont(StandardFonts.TimesRomanBold);
       const fontReg = await outPdf.embedFont(StandardFonts.TimesRoman);
@@ -2120,6 +2312,27 @@
             addedPage.drawText(aLabel, { x: x0 + 7, y: y0 + 6, size: 10.5, font: fontBold, color: rgb(0, 0, 0) });
           }
         }
+        // Optional TRUE COPY stamp ONLY on non-core Annexure pages
+        if (wantTrueCopy && addedPage && !isCorePleadingTitle(`${item.bookmark || ""} ${item.file.name || ""}`)) {
+          const box = addedPage.getMediaBox();
+          if (trueCopyStyle === "diagonal") {
+            addedPage.drawText("TRUE COPY", {
+              x: box.x + box.width * 0.25,
+              y: box.y + box.height * 0.42,
+              size: 38,
+              font: fontBold,
+              color: rgb(0.76, 0.78, 0.82),
+              rotate: degrees(35),
+            });
+          } else {
+            const tcLbl = "TRUE COPY";
+            const tcw = fontBold.widthOfTextAtSize(tcLbl, 8.5);
+            const tx0 = box.x + box.width - tcw - 28;
+            const ty0 = box.y + 18;
+            addedPage.drawRectangle({ x: tx0, y: ty0, width: tcw + 12, height: 15, color: rgb(1, 1, 1), borderColor: rgb(0.24, 0.28, 0.34), borderWidth: 0.7 });
+            addedPage.drawText(tcLbl, { x: tx0 + 6, y: ty0 + 4.5, size: 8.5, font: fontBold, color: rgb(0.24, 0.28, 0.34) });
+          }
+        }
       }
 
       const contentCount = outPdf.getPageCount();
@@ -2145,7 +2358,14 @@
         };
         const drawFooter = (pg) => {
           pg.drawLine({ start: { x: colSr, y: 82 }, end: { x: colEnd, y: 82 }, thickness: 0.5, color: rgb(0.6, 0.6, 0.6) });
-          pg.drawText("Date: ___________________", { x: colSr, y: 60, size: 11, font: fontReg });
+          if (fillPlaceDate) {
+            const now = new Date();
+            const dStr = `${String(now.getDate()).padStart(2, "0")}/${String(now.getMonth() + 1).padStart(2, "0")}/${now.getFullYear()}`;
+            pg.drawText(`Place: ${indexPlace}`, { x: colSr, y: 66, size: 10.5, font: fontReg });
+            pg.drawText(`Date: ${dStr}`, { x: colSr, y: 50, size: 10.5, font: fontReg });
+          } else {
+            pg.drawText("Date: ___________________", { x: colSr, y: 60, size: 11, font: fontReg });
+          }
           const sig = "Advocate for Petitioner / Applicant";
           pg.drawText(sig, { x: colEnd - fontReg.widthOfTextAtSize(sig, 11), y: 60, size: 11, font: fontReg });
         };
@@ -2198,7 +2418,7 @@
           const pgNum = startPageNumber + (i - idxSkipCount);
           const box = pg.getMediaBox();
           const rot = (((pg.getRotation().angle || 0) % 360) + 360) % 360;
-          const label = `Page ${pgNum} of ${denom}`;
+          const label = batesPrefix ? `${batesPrefix}${String(pgNum).padStart(3, "0")}` : `Page ${pgNum} of ${denom}`;
           const fs = 9.5;
           const tw = fontBold.widthOfTextAtSize(label, fs);
           const yOff = subsetItems[i - idxSkipCount] && subsetItems[i - idxSkipCount].annexure ? 58 : 24;
@@ -2535,6 +2755,7 @@
       const form = new FormData();
       form.append("use_ai", "true");
       form.append("annexure_style", ($("emAnnexPrefix") && $("emAnnexPrefix").value === "A") ? "alpha" : "P");
+      form.append("case_profile", ($("emQuickBundleSelect") && $("emQuickBundleSelect").value) || "");
       filesList.forEach((f) => {
         // Non-PDF images are normalized to JPEG bytes by imageFileToInfo(); keep extension aligned for magic-byte check
         const uploadName = f.isPdf ? f.name : f.name.replace(/\.[^.]+$/, "") + ".jpg";
@@ -2568,13 +2789,20 @@
       renderHomeSortReport(data, "");
       if (data.compliance) renderCompliancePanel(data.compliance);
       if (data.filing_meta) renderQuickCopyBox(data.filing_meta);
+      if (data.case_checklist) renderQuickBundleChecklist(data.case_checklist);
 
       // Step 2: Reuse job_id with zero file re-upload
       setDownloadBtnState("busy", "Sorting, removing duplicates & building court PDF…", "Building PDF…");
       setStatus("Sorting, removing duplicates & building court PDF…", "info");
       const wantCompress = Boolean($("emOptCompress") && $("emOptCompress").checked);
       const wantOcr = Boolean($("emOptOcr") && $("emOptOcr").checked);
+      const ocrLang = ($("emOcrLang") && $("emOcrLang").value) || "eng+hin";
       const wantStamp = Boolean($("emOptStampAnnex") && $("emOptStampAnnex").checked);
+      const wantTrueCopy = Boolean($("emOptTrueCopy") && $("emOptTrueCopy").checked);
+      const trueCopyStyle = ($("emTrueCopyStyle") && $("emTrueCopyStyle").value) || "corner";
+      const batesPrefix = ($("emBatesPrefix") && $("emBatesPrefix").value.trim()) || "";
+      const wantFillPlaceDate = Boolean($("emOptFillPlaceDate") && $("emOptFillPlaceDate").checked);
+      const indexPlace = ($("emIndexPlace") && $("emIndexPlace").value.trim()) || "Delhi";
       const annexPrefix = ($("emAnnexPrefix") && $("emAnnexPrefix").value) || "P";
       const caseHeader = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || "";
       const suggestedName = (data.filing_meta && data.filing_meta.output_filename) || "sorted_court_filing.pdf";
@@ -2598,7 +2826,13 @@
           annexure_prefix: annexPrefix,
           case_header: caseHeader,
           enable_ocr: wantOcr,
+          ocr_lang: ocrLang,
           compress_to_mb: wantCompress ? currentMaxMb() : null,
+          stamp_true_copy: wantTrueCopy,
+          true_copy_style: trueCopyStyle,
+          bates_prefix: batesPrefix,
+          fill_index_place_date: wantFillPlaceDate,
+          index_place: indexPlace,
         }),
       });
       if (!buildRes.ok) {
@@ -2684,7 +2918,14 @@
         const wantBm = $("emOptBookmarks").checked;
         const wantCompress = Boolean($("emOptCompress") && $("emOptCompress").checked);
         const caseHeader = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || "";
-        const baseOpts = { caseHeader };
+        const baseOpts = {
+          caseHeader,
+          stampTrueCopy: Boolean($("emOptTrueCopy") && $("emOptTrueCopy").checked),
+          trueCopyStyle: ($("emTrueCopyStyle") && $("emTrueCopyStyle").value) || "corner",
+          batesPrefix: ($("emBatesPrefix") && $("emBatesPrefix").value.trim()) || "",
+          fillPlaceDate: Boolean($("emOptFillPlaceDate") && $("emOptFillPlaceDate").checked),
+          indexPlace: ($("emIndexPlace") && $("emIndexPlace").value.trim()) || "Delhi",
+        };
 
         let full = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, baseOpts);
         let compressedNote = "";
@@ -2747,6 +2988,16 @@
     $("emDownloadBtn").addEventListener("click", exportFinalPdf);
     $("emDownloadBtn2").addEventListener("click", exportFinalPdf);
     if ($("emStampPreviewBtn")) $("emStampPreviewBtn").addEventListener("click", applyBulkAnnexureStampsInPreview);
+    if ($("emQuickBundleSelect")) $("emQuickBundleSelect").addEventListener("change", () => {
+      const selId = $("emQuickBundleSelect").value;
+      if (selId && CASE_PROFILES[selId] && $("emAnnexPrefix")) {
+        const dp = CASE_PROFILES[selId].default_prefix || CASE_PROFILES[selId].prefix;
+        if (dp && Array.from($("emAnnexPrefix").options).some((o) => o.value === dp)) {
+          $("emAnnexPrefix").value = dp;
+        }
+      }
+      renderQuickBundleChecklist(selId && lastCaseChecklist && lastCaseChecklist.profile_id === selId ? lastCaseChecklist : null);
+    });
     panel.querySelectorAll(".em-qc-copy").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tgt = $(btn.dataset.qcTarget);

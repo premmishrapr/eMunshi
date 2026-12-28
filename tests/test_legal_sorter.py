@@ -116,13 +116,14 @@ def test_mode_b_auto_index_links_and_toc_sync() -> None:
         report = analyze_legal_bundle(entries, use_ai=False, annexure_style="P")
         assert report["mode"] == "hierarchy_auto_index"
         roles = [it["role"] for it in report["items"]]
+        # Part 1 canonical FILING_SEQUENCE_ORDER places AUTHORIZATION (Vakalatnama) after ANNEXURE
         assert roles == [
             "MAIN_PLEADING",
             "VERIFICATION_OR_AFFIDAVIT",
+            "ANNEXURE",
+            "ANNEXURE",
+            "ANNEXURE",
             "AUTHORIZATION",
-            "ANNEXURE",
-            "ANNEXURE",
-            "ANNEXURE",
         ], f"Unexpected order: {roles}"
 
         annexes = [it for it in report["items"] if it["role"] == "ANNEXURE"]
@@ -171,7 +172,8 @@ def test_mode_b_auto_index_links_and_toc_sync() -> None:
             assert toc[0][1] == "Index" and toc[0][2] == 1
             assert len(toc) == 1 + len(report["items"])  # 1:1 flat, no extra parent node
             assert link_targets == toc_body_pages == {2, 4, 5, 6, 7, 8}
-            assert len(links) == (3 * 2) + (3 * 3)  # 3 core pleading rows (part+page) + 3 annex rows (part+annex+page)
+            # 3 core rows (part+page) + 3 annex rows (part+annex+page) = 15 link rects
+            assert len(links) == (3 * 2) + (3 * 3)
         finally:
             doc.close()
     print("MODE_B_AUTO_INDEX_LINKS_AND_TOC_OK")
@@ -1131,6 +1133,161 @@ def test_fixture_mixed_rotated_scan_standalone_id() -> None:
     print("FIXTURE_MIXED_ROTATED_SCAN_STANDALONE_ID_OK")
 
 
+def test_fixture_sec_138_ni_act_and_new_features() -> None:
+    """
+    Fixture 4 (Sec 138 NI Act) + Part 3 features:
+      - Auto-detects sec_138_ni profile & reports missing Bank Return Memo when omitted
+      - Full bundle passes checklist with zero missing required items
+      - TRUE COPY stamp appears ONLY on Annexure pages, NEVER on Core Pleadings
+      - Smart Bates numbering (NI-001, NI-002...) replaces 'Page X of M'
+      - Auto-Fill Place & Today's Date on generated Index page
+      - GET /api/court-taxonomy/profiles returns canonical profiles
+    """
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as tmp:
+        c138 = _make_text_pdf(os.path.join(tmp, "complaint_138.pdf"), [
+            "IN THE COURT OF JMFC, DELHI\nRohan Mehta v. Arjun Enterprises\n"
+            "COMPLAINT UNDER SECTION 138 OF NEGOTIABLE INSTRUMENTS ACT\nDishonour of cheque for legally enforceable debt.",
+        ])
+        cheque = _make_text_pdf(os.path.join(tmp, "cheque.pdf"), [
+            "DISHONOURED CHEQUE\nCheque No. 554433\nDated: 01.07.2026\nAmount: Rs. 2,50,000/-",
+        ])
+        memo = _make_text_pdf(os.path.join(tmp, "return_memo.pdf"), [
+            "BANK RETURN MEMO\nDated: 05.07.2026\nReason for return: Funds Insufficient.",
+        ])
+        notice = _make_text_pdf(os.path.join(tmp, "demand_notice.pdf"), [
+            "LEGAL DEMAND NOTICE\nDated: 15.07.2026\nNotice u/s 138 NI Act demanding Rs. 2,50,000/- within 15 days.",
+        ])
+        postal = _make_text_pdf(os.path.join(tmp, "speed_post.pdf"), [
+            "INDIA POST SPEED POST RECEIPT\nConsignment No. ED777888999IN\nDated: 16.07.2026\nProof of dispatch.",
+        ])
+        aff = _make_text_pdf(os.path.join(tmp, "evidence_affidavit.pdf"), [
+            "EVIDENCE AFFIDAVIT\nPre-summoning evidence affidavit of Complainant Rohan Mehta solemnly affirmed on oath.",
+        ])
+        vak = _make_text_pdf(os.path.join(tmp, "vakalatnama.pdf"), [
+            "VAKALATNAMA\nCounsel appointed for Complainant.",
+        ])
+
+        # 1. Missing-document checklist check (omit Bank Return Memo)
+        rep_miss = analyze_legal_bundle([
+            {"filename": "complaint_138.pdf", "path": c138},
+            {"filename": "cheque.pdf", "path": cheque},
+            {"filename": "demand_notice.pdf", "path": notice},
+            {"filename": "speed_post.pdf", "path": postal},
+            {"filename": "evidence_affidavit.pdf", "path": aff},
+        ], use_ai=False)
+        assert rep_miss["detected_case_type"]["id"] == "sec_138_ni", f"Got {rep_miss['detected_case_type']}"
+        miss_labels = [m["label"] for m in rep_miss["case_checklist"]["missing_items"]]
+        assert any("Return Memo" in lb for lb in miss_labels), f"Expected Bank Return Memo flagged missing: {miss_labels}"
+
+        # 2. Full bundle with TRUE COPY + Bates (NI-) + Place & Date + Hindi OCR graceful fallback
+        rep = analyze_legal_bundle([
+            {"filename": "speed_post.pdf", "path": postal},
+            {"filename": "vakalatnama.pdf", "path": vak},
+            {"filename": "return_memo.pdf", "path": memo},
+            {"filename": "complaint_138.pdf", "path": c138},
+            {"filename": "demand_notice.pdf", "path": notice},
+            {"filename": "evidence_affidavit.pdf", "path": aff},
+            {"filename": "cheque.pdf", "path": cheque},
+        ], use_ai=False, annexure_style="P")
+        assert rep["mode"] == "hierarchy_auto_index"
+        assert rep["detected_case_type"]["id"] == "sec_138_ni"
+        assert len(rep["case_checklist"]["missing_items"]) == 0, f"Unexpected missing checklist items: {rep['case_checklist']}"
+        assert [it["role"] for it in rep["items"]] == [
+            "MAIN_PLEADING",
+            "VERIFICATION_OR_AFFIDAVIT",
+            "ANNEXURE", "ANNEXURE", "ANNEXURE", "ANNEXURE",
+            "AUTHORIZATION",
+        ]
+
+        out_pdf = os.path.join(tmp, "sec138_out.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+            stamp_true_copy=True, true_copy_style="corner",
+            bates_prefix="NI-",
+            fill_index_place_date=True, index_place="Mumbai",
+            enable_ocr=True, ocr_lang="eng+hin",
+        )
+        assert meta["true_copy_stamped_pages"] == 4, f"Expected TRUE COPY strictly on 4 annexure pages, got {meta['true_copy_stamped_pages']}"
+        today_str = datetime.now().strftime("%d/%m/%Y")
+        doc = fitz.open(out_pdf)
+        try:
+            idx_txt = doc[0].get_text("text")
+            assert "Place: Mumbai" in idx_txt and today_str in idx_txt, f"Missing Place/Date footer on Index: {idx_txt}"
+            assert "NI-001" not in idx_txt, "Index must stay unnumbered!"
+            # Bates numbering on body pages 1..7 (NI-001 .. NI-007)
+            for bp in range(1, len(doc)):
+                pg_txt = doc[bp].get_text("text")
+                assert f"NI-{bp:03d}" in pg_txt, f"Missing Bates NI-{bp:03d} on phys p.{bp + 1}"
+            # TRUE COPY ONLY on Annexures (phys p.4..7), NEVER on Core Pleadings (p.2, p.3, p.8)
+            for mi in meta["manifest_items"]:
+                pg_txt = doc[mi["start_page"] - 1].get_text("text")
+                if mi["is_core_pleading"]:
+                    assert "TRUE COPY" not in pg_txt, f"Core pleading wrongly got TRUE COPY: {mi}"
+                elif mi["is_annexure"]:
+                    assert "TRUE COPY" in pg_txt, f"Annexure missing TRUE COPY: {mi}"
+        finally:
+            doc.close()
+
+        # 3. Taxonomy profiles endpoint & commercial Statement of Truth check
+        tc = TestClient(app)
+        rp = tc.get("/api/court-taxonomy/profiles")
+        assert rp.status_code == 200
+        pids = {p["id"] for p in rp.json()["profiles"]}
+        assert {"sec_138_ni", "bail_application", "civil_suit", "commercial_suit", "high_court_writ", "consumer_complaint", "family_matter", "pgc_rti", "arbitration"}.issubset(pids)
+
+    print("FIXTURE_SEC_138_NI_ACT_AND_NEW_FEATURES_OK")
+
+
+def test_taxonomy_commercial_and_14digit_rotated_scan() -> None:
+    """Verify commercial Statement of Truth detection + 14-digit newline-split ID on 90-deg rotated scan."""
+    with tempfile.TemporaryDirectory() as tmp:
+        plaint = _make_text_pdf(os.path.join(tmp, "plaint.pdf"), [
+            "IN THE COURT OF DISTRICT JUDGE (COMMERCIAL)\nAlpha Corp v. Beta Ltd\nCOMMERCIAL PLAINT\nSuit for recovery.",
+        ])
+        rep_no_sot = analyze_legal_bundle([{"filename": "plaint.pdf", "path": plaint}], use_ai=False, case_profile="commercial_suit")
+        assert any("Statement of Truth" in m["label"] for m in rep_no_sot["case_checklist"]["missing_items"])
+
+        sot = _make_text_pdf(os.path.join(tmp, "sot.pdf"), [
+            "STATEMENT OF TRUTH\nI, Authorized Signatory, verify contents of the commercial plaint.",
+        ])
+        rep_with_sot = analyze_legal_bundle([
+            {"filename": "plaint.pdf", "path": plaint},
+            {"filename": "sot.pdf", "path": sot},
+        ], use_ai=False, case_profile="commercial_suit")
+        assert not any("Statement of Truth" in m["label"] for m in rep_with_sot["case_checklist"]["missing_items"])
+
+        # 14-digit newline-split ID with OCR noise lines between label and number
+        idx = _make_text_pdf(os.path.join(tmp, "idx.pdf"), [
+            "INDEX\n1. Writ Petition\n2. Grievance No. 40094260013388 | Annexure P-1\n",
+        ])
+        wp = _make_text_pdf(os.path.join(tmp, "wp.pdf"), ["WRIT PETITION\nPetitioner v. Respondent."])
+        rot14 = os.path.join(tmp, "rot14.pdf")
+        img = Image.new("RGB", (600, 840), (245, 245, 245))
+        d = ImageDraw.Draw(img)
+        d.rectangle([50, 90, 500, 130], fill=(20, 20, 20))
+        rdoc = fitz.open()
+        rpg = rdoc.new_page(width=595.28, height=841.89)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        rpg.insert_image(fitz.Rect(10, 10, 585, 830), stream=buf.getvalue())
+        rpg.insert_textbox(fitz.Rect(40, 40, 420, 320), "Complaint No-\nName\nVGR.\n400942\n60013388", fontsize=11, render_mode=3)
+        rpg.set_rotation(90)
+        rdoc.save(rot14)
+        rdoc.close()
+
+        rep14 = analyze_legal_bundle([
+            {"filename": "idx.pdf", "path": idx},
+            {"filename": "wp.pdf", "path": wp},
+            {"filename": "rot14.pdf", "path": rot14},
+        ], use_ai=False)
+        assert len(rep14["missing_items"]) == 0, f"14-digit OCR-noisy rotated slip failed to match: {rep14['missing_items']}"
+    print("TAXONOMY_COMMERCIAL_AND_14DIGIT_ROTATED_OK")
+
+
 if __name__ == "__main__":
     test_mode_b_auto_index_links_and_toc_sync()
     test_mode_a_numbered_index_strict_toc_and_links()
@@ -1145,4 +1302,6 @@ if __name__ == "__main__":
     test_fixture_civil_commercial_suit()
     test_fixture_criminal_bail_application()
     test_fixture_mixed_rotated_scan_standalone_id()
+    test_fixture_sec_138_ni_act_and_new_features()
+    test_taxonomy_commercial_and_14digit_rotated_scan()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")

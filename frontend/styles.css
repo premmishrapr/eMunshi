@@ -2759,3 +2759,101 @@ html, body {
   gap: 4px;
 }
 
+/* ---------- Court Taxonomy, Quick Bundle Check & Split Annexure UI ---------- */
+.em-bates-input {
+  width: 175px;
+  min-width: 140px;
+}
+
+.em-place-input {
+  width: 120px;
+  min-width: 96px;
+}
+
+.em-quick-bundle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.em-checklist-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--bg-paper);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.em-chk-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 0.84rem;
+}
+
+.em-chk-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.em-chk-chip {
+  font-size: 0.76rem;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.em-chk-chip.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.em-chk-chip.miss {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.em-split-btn {
+  width: 100%;
+  margin-top: 5px;
+  padding: 4px 6px;
+  font-size: 0.71rem;
+  font-weight: 500;
+  color: var(--navy);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-strong);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.em-split-btn:hover,
+.em-split-btn:focus-visible {
+  background: #e2e8f0;
+  border-color: var(--navy);
+}
+
+.em-page-card.em-annex-split-start {
+  border-left: 3px solid var(--navy);
+}
+
+@media (max-width: 600px) {
+  .em-bates-input,
+  .em-place-input {
+    width: 100%;
+  }
+}
+

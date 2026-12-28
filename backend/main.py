@@ -1362,16 +1362,30 @@ class LegalSortBuildRequest(BaseModel):
     annexure_prefix: str = "P"
     case_header: str = ""
     enable_ocr: bool = False
+    ocr_lang: str = "eng+hin"
     compress_to_mb: Optional[float] = None
+    stamp_true_copy: bool = False
+    true_copy_style: str = "corner"
+    bates_prefix: str = ""
+    fill_index_place_date: bool = False
+    index_place: str = "Delhi"
 
 
 # -------------------- Universal Legal Filing & Auto-Indexing Engine --------------------
+
+@app.get("/api/court-taxonomy/profiles")
+async def api_court_taxonomy_profiles() -> Dict[str, Any]:
+    """Return canonical Indian court case-type profiles for the Quick Bundle Check UI."""
+    from .court_taxonomy import list_case_type_profiles_public
+    return {"profiles": list_case_type_profiles_public()}
+
 
 @app.post("/api/legal-sort/analyze", dependencies=[Depends(rate_limit_ai)])
 async def api_legal_sort_analyze(
     files: List[UploadFile] = File(...),
     use_ai: bool = Form(True),
     annexure_style: str = Form("P"),
+    case_profile: str = Form(""),
 ) -> Dict[str, Any]:
     """
     Analyze any mixed bundle of Indian legal PDFs/images, classify roles,
@@ -1401,7 +1415,12 @@ async def api_legal_sort_analyze(
                 f.write(content)
             entries.append({"path": save_path, "filename": safe_name})
 
-        report = analyze_legal_bundle(entries, use_ai=use_ai, annexure_style=style)
+        report = analyze_legal_bundle(
+            entries,
+            use_ai=use_ai,
+            annexure_style=style,
+            case_profile=(case_profile or "").strip(),
+        )
         groups = report.pop("_groups")
         with JOBS_LOCK:
             JOBS[job_id] = {
@@ -1478,7 +1497,13 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
             annexure_prefix=req.annexure_prefix,
             case_header=req.case_header,
             enable_ocr=req.enable_ocr,
+            ocr_lang=req.ocr_lang,
             compress_to_mb=req.compress_to_mb,
+            stamp_true_copy=req.stamp_true_copy,
+            true_copy_style=req.true_copy_style,
+            bates_prefix=req.bates_prefix,
+            fill_index_place_date=req.fill_index_place_date,
+            index_place=req.index_place,
         )
         safe_ascii = lambda v: "".join(ch for ch in str(v or "") if 32 <= ord(ch) <= 126)[:180]
         file_size_bytes = os.path.getsize(out_path)

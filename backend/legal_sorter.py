@@ -28,6 +28,19 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from PIL import Image, ImageOps, ImageStat
 import pymupdf as fitz  # PyMuPDF
 
+from .court_taxonomy import (
+    CASE_TYPE_PROFILES,
+    CORE_PLEADING_ROLES,
+    DOCUMENT_CATALOG,
+    FILING_SEQUENCE_ORDER,
+    LEGAL_ROLES,
+    ROLE_DISPLAY_LABELS,
+    ROLE_HIERARCHY_RANK,
+    check_bundle_against_profile,
+    detect_case_type,
+    detect_document_subtype_key,
+    list_case_type_profiles_public,
+)
 from .gemini_client import generate_content_with_fallback
 from .pdf_fonts import estimate_block_height, finalize_unicode_pdf, insert_rich_text
 from .processor import COURT_PRESETS, check_tesseract_status
@@ -56,68 +69,6 @@ SCANNED_TEXT_THRESHOLD = 40
 DHASH_MAX_HAMMING = 6
 MAX_AI_THUMBS = 12
 THUMB_WIDTH_PX = 420
-
-LEGAL_ROLES: Tuple[str, ...] = (
-    "INDEX",
-    "COURT_FEE_STAMP",
-    "FILING_MEMO",
-    "URGENCY_APPLICATION",
-    "LIST_OF_DATES_SYNOPSIS",
-    "MEMO_OF_PARTIES",
-    "MAIN_PLEADING",
-    "VERIFICATION_OR_AFFIDAVIT",
-    "AUTHORIZATION",
-    "PROCESS_FEE",
-    "ANNEXURE",
-    "PROOF_OF_SERVICE",
-    "MISC_UNCLASSIFIED",
-)
-
-# Core Court Pleadings: NEVER classified or stamped as Annexures!
-CORE_PLEADING_ROLES: frozenset[str] = frozenset({
-    "INDEX",
-    "COURT_FEE_STAMP",
-    "FILING_MEMO",
-    "URGENCY_APPLICATION",
-    "LIST_OF_DATES_SYNOPSIS",
-    "MEMO_OF_PARTIES",
-    "MAIN_PLEADING",
-    "VERIFICATION_OR_AFFIDAVIT",
-    "AUTHORIZATION",
-    "PROCESS_FEE",
-})
-
-ROLE_HIERARCHY_RANK: Dict[str, int] = {
-    "INDEX": 0,
-    "COURT_FEE_STAMP": 1,
-    "FILING_MEMO": 2,
-    "URGENCY_APPLICATION": 3,
-    "LIST_OF_DATES_SYNOPSIS": 4,
-    "MEMO_OF_PARTIES": 5,
-    "MAIN_PLEADING": 6,
-    "VERIFICATION_OR_AFFIDAVIT": 7,
-    "AUTHORIZATION": 8,
-    "PROCESS_FEE": 9,
-    "ANNEXURE": 10,
-    "PROOF_OF_SERVICE": 11,
-    "MISC_UNCLASSIFIED": 12,
-}
-
-ROLE_DISPLAY_LABELS: Dict[str, str] = {
-    "INDEX": "Index",
-    "COURT_FEE_STAMP": "Court Fee / Stamp Paper",
-    "FILING_MEMO": "Filing Memo / Checklist",
-    "URGENCY_APPLICATION": "Urgency Application",
-    "LIST_OF_DATES_SYNOPSIS": "Synopsis & List of Dates",
-    "MEMO_OF_PARTIES": "Memo of Parties",
-    "MAIN_PLEADING": "Main Pleading / Petition",
-    "VERIFICATION_OR_AFFIDAVIT": "Supporting Affidavit",
-    "AUTHORIZATION": "Vakalatnama / Authorization",
-    "PROCESS_FEE": "Process Fee",
-    "ANNEXURE": "Annexure",
-    "PROOF_OF_SERVICE": "Proof of Service",
-    "MISC_UNCLASSIFIED": "Additional Document",
-}
 
 _STOPWORDS = {
     "the", "and", "for", "with", "from", "that", "this", "of", "in", "on", "to",
@@ -229,6 +180,7 @@ class DocumentGroup:
     index_has_numbering: bool = False
     is_extra: bool = False
     confidence: float = 0.6
+    subtype: str = ""
 
 
 # -------------------- Hashing, Dates & Generic Helpers --------------------
@@ -722,19 +674,19 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
         return "INDEX", 0.96
 
     # 1b. COURT FEE / STAMP
-    if any(k in combined_zone for k in ("e-court fee", "court fee receipt", "court fee", "shcil", "stamp duty", "judicial stamp", "non-judicial stamp", "court_fee", "courtfee")):
+    if any(k in combined_zone for k in ("e-court fee", "court fee receipt", "court fee", "shcil", "treasury challan", "e-stamp", "stamp duty", "judicial stamp", "non-judicial stamp", "filing fee receipt", "court_fee", "courtfee")):
         return "COURT_FEE_STAMP", 0.90
 
     # 1c. FILING MEMO / CHECKLIST
-    if any(k in combined_zone for k in ("filing memo", "memo of filing", "registry proforma", "scrutiny sheet", "e-filing acknowledgment")):
+    if any(k in combined_zone for k in ("filing memo", "memo of filing", "opening sheet", "check list", "checklist", "registry proforma", "scrutiny sheet", "e-filing acknowledgment")):
         return "FILING_MEMO", 0.88
 
     # 1d. URGENCY APPLICATION
-    if any(k in combined_zone for k in ("urgent application", "urgency application", "urgent hearing", "mentioning memo")):
+    if any(k in combined_zone for k in ("urgent application", "urgency application", "urgent hearing", "early hearing application", "listing application", "mentioning memo")):
         return "URGENCY_APPLICATION", 0.90
 
     # 1e. LIST OF DATES / SYNOPSIS
-    if any(k in combined_zone for k in ("list of dates", "dates and events", "synopsis and list of dates", "synopsis")):
+    if any(k in combined_zone for k in ("list of dates", "dates and events", "synopsis and list of dates", "synopsis", "chronology of events")):
         return "LIST_OF_DATES_SYNOPSIS", 0.90
 
     # 1f. MEMO OF PARTIES
@@ -742,17 +694,29 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
         return "MEMO_OF_PARTIES", 0.92
 
     # 1g. PROCESS FEE
-    if any(k in combined_zone for k in ("process fee", "process_fee", "pf form", "talbana")):
+    if any(k in combined_zone for k in ("process fee", "process_fee", "pf form", "talbana", "summons copy")):
         return "PROCESS_FEE", 0.90
 
-    # 1h. AUTHORIZATION (Vakalatnama / PoA / Letter of Authorization — heading/standalone title only)
-    if re.search(r"(?:^|\n)\s*(?:vakalatnama|power\s+of\s+attorney|letter\s+of\s+authori[sz]ation|board\s+resolution|authority\s+letter)\b", zone_l) or any(k in fname_l for k in ("vakalat", "power_of_attorney", "authorization", "authority_letter")):
+    # 1g2. PROOF OF ADVANCE SERVICE (formal filing proof — distinct from annexure Speed Post receipts)
+    if any(k in combined_zone for k in ("advance service proof", "proof of advance service", "email service proof", "affidavit of advance service", "certificate of service")):
+        return "PROOF_OF_SERVICE", 0.90
+
+    # 1h. AUTHORIZATION (Vakalatnama / PoA / Letter of Authorization / Board Resolution — heading/standalone title only)
+    if re.search(r"(?:^|\n)\s*(?:vakalatnama|memo\s+of\s+appearance|power\s+of\s+attorney|letter\s+of\s+authori[sz]ation|board\s+resolution|authority\s+letter)\b", zone_l) or any(k in fname_l for k in ("vakalat", "power_of_attorney", "authorization", "authorisation", "authority_letter", "board_resolution")):
         return "AUTHORIZATION", 0.92
 
-    # 1i. VERIFICATION / SUPPORTING AFFIDAVIT / SERVICE AFFIDAVIT (standalone only)
-    is_aff_heading = bool(re.search(r"(?:^|\n)\s*(?:supporting\s+|service\s+)?affidavit\b|(?:^|\n)\s*verification\b|statement\s+of\s+truth\b", zone_l))
-    if is_aff_heading or ("solemnly affirm" in head_l and len(raw) < 2000 and "plaint" not in fname_l and "petition" not in fname_l) or any(k in fname_l for k in ("affidavit", "verification")):
+    # 1i. VERIFICATION / SUPPORTING AFFIDAVIT / STATEMENT OF TRUTH / INCOME & ASSETS / EVIDENCE AFFIDAVIT
+    is_aff_heading = bool(re.search(r"(?:^|\n)\s*(?:supporting\s+|service\s+|evidence\s+|income\s+and\s+assets\s+)?affidavit\b|(?:^|\n)\s*verification\b|statement\s+of\s+truth\b|pre\-summoning\s+evidence", zone_l))
+    if is_aff_heading or ("solemnly affirm" in head_l and len(raw) < 2200 and "plaint" not in fname_l and "petition" not in fname_l and "complaint" not in fname_l) or any(k in fname_l for k in ("affidavit", "verification", "statement_of_truth")):
         return "VERIFICATION_OR_AFFIDAVIT", 0.88
+
+    # 1i2. INTERIM APPLICATION (Stay / Order 39 R1&2 / Condonation / Exemption / Misc I.A.)
+    if re.search(r"(?:^|\n)\s*(?:stay\s+application|application\s+for\s+stay|exemption\s+application|condonation\s+of\s+delay|interlocutory\s+application|miscellaneous\s+application|i\.?a\.?\s+no\.?\s*\d|application\s+under\s+order\s+39|order\s+xxxix)\b", zone_l) or any(k in fname_l for k in ("stay_app", "order39", "injunction", "condonation", "exemption", "interim_app")):
+        return "INTERIM_APPLICATION", 0.88
+
+    # 1i3. LIST OF DOCUMENTS / LIST OF WITNESSES
+    if re.search(r"(?:^|\n)\s*(?:list\s+of\s+documents|list\s+of\s+relied\s+upon\s+documents|list\s+of\s+witnesses|order\s+vii\s+rule\s+14)\b", zone_l) or any(k in fname_l for k in ("list_of_documents", "list_of_witnesses")):
+        return "LIST_OF_DOCUMENTS", 0.89
 
     # 1j. Portal / supporting documentary records BEFORE MAIN_PLEADING so "Complaint Code:" never triggers "plaint"!
     if re.search(r"^\s*(?:action\s+history|online\s+rti|rti\s+online|complaint\s+code|grievance\s+(?:no|code|id)|details\s+of\s+application\s+status|date\s*/\s*time\s*:|measure\b|home\s*$)", title_l, re.M):
@@ -761,15 +725,17 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
     # 2. MAIN PLEADING (check top heading / formal salutation BEFORE generic annexure cues so
     #    paragraphs referencing "Annexure P-1 enclosed herewith" never misclassify the Petition!)
     pleading_re = re.compile(
-        r"\b(?:plaint|writ\s+petition|civil\s+suit|suit\s+for|consumer\s+complaint|"
-        r"formal\s+complaint|complaint\s+(?:under\s+section|u/s)|criminal\s+appeal|"
-        r"civil\s+appeal|revision\s+petition|bail\s+application|anticipatory\s+bail|"
+        r"\b(?:plaint|writ\s+petition|special\s+leave\s+petition|slp\s*\(|civil\s+suit|suit\s+for|"
+        r"consumer\s+complaint|formal\s+complaint|complaint\s+(?:under\s+section|u/s)|"
+        r"cheque\s+bounce\s+complaint|divorce\s+petition|maintenance\s+petition|dv\s+petition|"
+        r"domestic\s+violence|statement\s+of\s+claim|claim\s+statement|criminal\s+appeal|"
+        r"civil\s+appeal|revision\s+petition|bail\s+application|anticipatory\s+bail|regular\s+bail|"
         r"written\s+statement|rejoinder|replication|counter\s+affidavit|"
         r"original\s+application|memorandum\s+of\s+appeal|petition\s+under\s+article|"
         r"application\s+under\s+section|public\s+grievances\s+commission)\b",
         re.I,
     )
-    if pleading_re.search(title_zone) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or re.search(r"(?<![a-z])(?:plaint|petition|writ|bail|suit|written_statement|rejoinder)(?![a-z])", fname_l):
+    if pleading_re.search(title_zone) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or re.search(r"(?<![a-z])(?:plaint|petition|writ|bail|suit|slp|written_statement|rejoinder|replication)(?![a-z])", fname_l):
         # Guard: if top 120 chars explicitly start with "ANNEXURE X", it is an attached copy of an order/pleading
         if not re.match(r"^\s*annex(?:ure)?[\s\.\-:]*[a-z0-9\-]+", title_l, re.I):
             return "MAIN_PLEADING", 0.86
@@ -779,52 +745,21 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
     if _ANNEXURE_RE.search(title_zone) or _ANNEXURE_RE.search(fname_l) or "enclosed herewith" in zone_l or "attached herewith" in zone_l:
         return "ANNEXURE", 0.88
 
-    # 3c. Comprehensive Indian Court Evidence / Proof keywords
-    annex_terms = (
-        # ID proofs
-        "aadhaar", "aadhar", "uidai", "pan card", "income tax department", "voter id", "epic card",
-        "election commission", "passport", "driving licence", "driving license",
-        # Utility & communication bills
-        "electricity bill", "water bill", "phone bill", "telephone bill", "mobile bill", "gas bill",
-        "utility bill", "bill", "invoice", "tax invoice",
-        # Financial / employment
-        "bank statement", "account statement", "passbook", "salary slip", "pay slip", "payslip",
-        "cheque", "receipt",
-        # Agreements & deeds
-        "rent agreement", "tenancy agreement", "leave and license", "sale deed", "gift deed",
-        "lease deed", "agreement to sell", "agreement", "memorandum of understanding", "mou",
-        # Legal notices & postal receipts / tracking
-        "legal notice", "demand notice", "notice", "postal receipt", "speed post", "india post",
-        "track consignment", "consignment no", "tracking", "courier slip", "courier receipt",
-        "acknowledgment due", "registered post", "proof of service",
-        # Medical records & bills
-        "medical report", "medical bill", "medical record", "mlc", "post mortem", "discharge summary",
-        "prescription", "hospital", "lab report", "x-ray", "mri",
-        # Police / criminal records
-        "fir", "first information report", "dd entry", "daily diary", "charge sheet",
-        "chargesheet", "final report", "challan",
-        # Lower court orders / judgments
-        "impugned order", "lower court", "order dated", "certified copy", "judgment", "decree", "order sheet",
-        # Media, digital proofs & certificates
-        "photograph", "photo", "whatsapp", "chat", "email", "e-mail", "sms", "screenshot",
-        "certificate", "65b", "63 bsa", "site plan", "map", "exhibit",
-        # Portal / grievance / RTI / ATR docs
-        "rti application", "rti request", "rti appeal", "grievance", "portal printout",
-        "representation", "insurance", "atr", "action taken report", "rejection",
-    )
-    annex_fname_terms = (
-        "annex", "aadhaar", "aadhar", "pan", "voter", "passport", "license", "licence",
-        "bill", "bank", "statement", "salary", "payslip", "medical", "hospital",
-        "fir", "dd_entry", "chargesheet", "challan", "map", "atr", "rti", "grievance",
-        "notice", "deed", "agreement", "receipt", "postal", "speed_post", "speedpost",
-        "tracking", "courier", "photo", "whatsapp", "chat", "email", "cert", "order",
-        "judgment", "cheque", "invoice", "screenshot",
-    )
-    if any(k in combined_zone for k in annex_terms) or re.search(
-        r"(?<![a-z])(?:" + "|".join(re.escape(t) for t in annex_fname_terms) + r")(?![a-z])",
-        fname_l,
-    ):
-        return "ANNEXURE", 0.78
+    # 3b. Delegate universal evidence detection directly to DOCUMENT_CATALOG (single source of truth)
+    for cat_entry in DOCUMENT_CATALOG.values():
+        if not cat_entry.get("is_annexure"):
+            continue
+        if any(k in combined_zone for k in cat_entry["keywords"]):
+            return "ANNEXURE", 0.80
+        f_kws = cat_entry.get("fname_keywords") or ()
+        if f_kws and re.search(
+            r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in f_kws) + r")(?![a-z0-9])",
+            fname_l,
+        ):
+            return "ANNEXURE", 0.78
+
+    if "enclosed herewith" in combined_zone or "exhibit" in combined_zone:
+        return "ANNEXURE", 0.76
 
     if "hon'ble" in title_l and ("petitioner" in head_l or "plaintiff" in head_l or "complainant" in head_l):
         return "MAIN_PLEADING", 0.65
@@ -996,6 +931,7 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
                 source_names=[pg.source_name],
                 detected_ids=ids,
                 confidence=conf,
+                subtype=detect_document_subtype_key(pg.text, pg.source_name),
             )
             groups.append(cur_group)
             prev_header_tokens = curr_header_tokens
@@ -2110,6 +2046,7 @@ def analyze_legal_bundle(
     *,
     use_ai: bool = True,
     annexure_style: str = "P",
+    case_profile: str = "",
 ) -> Dict[str, Any]:
     """
     Analyze mixed uploaded PDFs/images, classify roles, detect duplicates, sort
@@ -2182,6 +2119,19 @@ def analyze_legal_bundle(
     court_name = filing_meta["court_name"] or court_name
     case_title = filing_meta["case_title"] or case_title
     compliance = compute_compliance_report(pages, ordered_groups)
+    all_text_blob = "\n".join((p.text or "")[:1200] for p in pages if not p.is_duplicate)
+    detected_case = detect_case_type(all_text_blob)
+    active_profile_id = (case_profile or "").strip() or detected_case["id"]
+    groups_meta_for_check = [
+        {
+            "role": g.role,
+            "subtype": g.subtype or detect_document_subtype_key(g.pages[0].text if g.pages else "", g.source_names[0] if g.source_names else ""),
+            "title": g.title,
+            "source_names": g.source_names,
+        }
+        for g in ordered_groups
+    ]
+    case_checklist = check_bundle_against_profile(active_profile_id, groups_meta_for_check, all_text_blob)
 
     all_warnings = dup_warnings + sort_warnings
     duplicate_pages = [
@@ -2219,6 +2169,7 @@ def analyze_legal_bundle(
             "group_id": g.group_id,
             "role": g.role,
             "role_label": ROLE_DISPLAY_LABELS.get(g.role, g.role),
+            "subtype": g.subtype or detect_document_subtype_key(g.pages[0].text if g.pages else "", g.source_names[0] if g.source_names else ""),
             "title": g.title,
             "annexure_label": g.annexure_label,
             "date_iso": g.date_iso,
@@ -2241,6 +2192,9 @@ def analyze_legal_bundle(
         "case_title": case_title,
         "filing_meta": filing_meta,
         "compliance": compliance,
+        "detected_case_type": detected_case,
+        "case_checklist": case_checklist,
+        "available_case_profiles": list_case_type_profiles_public(),
         "items": items_out,
         "missing_items": missing_items,
         "duplicates": duplicate_pages,
@@ -2341,6 +2295,8 @@ def _render_index_pdf_doc(
     *,
     court_name: str = "",
     case_title: str = "",
+    fill_place_date: bool = False,
+    index_place: str = "Delhi",
 ) -> Tuple[fitz.Document, List[Dict[str, Any]]]:
     """
     Generate a clean, unbranded A4 Court INDEX PDF (1 or more pages if long)
@@ -2428,7 +2384,13 @@ def _render_index_pdf_doc(
     if sig_y > A4_HEIGHT_PT - mb - 24.0:
         page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
         sig_y = mt + 20.0
-    insert_rich_text(page, fitz.Rect(ml, sig_y, ml + 200, sig_y + 36), "Place:\nDate:", fontsize=10.5, align="left", line_height=1.45)
+    if fill_place_date:
+        clean_place = " ".join(str(index_place or "Delhi").split()).strip()[:48] or "Delhi"
+        today_str = datetime.now().strftime("%d/%m/%Y")
+        footer_left = f"Place: {clean_place}\nDate: {today_str}"
+    else:
+        footer_left = "Place:\nDate:"
+    insert_rich_text(page, fitz.Rect(ml, sig_y, ml + 220, sig_y + 36), footer_left, fontsize=10.5, align="left", line_height=1.45)
     insert_rich_text(page, fitz.Rect(ml + table_w - 230, sig_y, ml + table_w, sig_y + 36), "Advocate / Petitioner\n(Signature)", fontsize=10.5, bold=True, align="right", line_height=1.45)
     return doc, link_specs
 
@@ -2525,9 +2487,10 @@ def _visual_draw_rect(page: fitz.Page, visual_rect: fitz.Rect, **kwargs) -> None
         page.draw_rect(unrot, **kwargs)
 
 
-def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
-    """Render tiny, transparent, non-obstructive page number in VISUAL top-right margin (all rotations)."""
-    label = f"Page {current} of {total}"
+def _stamp_page_number(page: fitz.Page, current: int, total: int, bates_prefix: str = "") -> None:
+    """Render tiny, transparent, non-obstructive page number or Bates stamp in VISUAL top-right margin (all rotations)."""
+    clean_bates = re.sub(r"[^A-Za-z0-9\-_]", "", (bates_prefix or "").strip())[:12]
+    label = f"{clean_bates}{current:03d}" if clean_bates else f"Page {current} of {total}"
     w = page.rect.width
     fs = 8.5
     fontname = "helv"
@@ -2543,6 +2506,49 @@ def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
         fontname=fontname,
         color=(0.133, 0.133, 0.133),  # #222222
     )
+
+
+def _stamp_true_copy_mark(page: fitz.Page, style: str = "corner") -> None:
+    """Stamp subtle 'TRUE COPY' mark ONLY on Annexure pages (corner bottom-right or faint diagonal)."""
+    st = (style or "corner").strip().lower()
+    w, h = page.rect.width, page.rect.height
+    if st == "diagonal":
+        rot = int(page.rotation or 0) % 360
+        cx, cy = w * 0.5, h * 0.5
+        if rot == 0:
+            page.insert_text(
+                fitz.Point(cx - 88, cy + 36),
+                "TRUE COPY",
+                fontsize=34,
+                fontname="hebo",
+                color=(0.76, 0.78, 0.82),
+                morph=(fitz.Point(cx, cy), fitz.Matrix(35)),
+                overlay=True,
+            )
+        else:
+            pt = fitz.Point(cx - 72, cy) * page.derotation_matrix
+            page.insert_text(
+                pt,
+                "TRUE COPY",
+                fontsize=28,
+                fontname="hebo",
+                color=(0.76, 0.78, 0.82),
+                rotate=rot,
+                overlay=True,
+            )
+        return
+    # Default: crisp subtle bottom-right corner stamp
+    label = "TRUE COPY"
+    fs = 7.8
+    fontname = "hebo"
+    tw = fitz.get_text_length(label, fontname=fontname, fontsize=fs)
+    pad_x, box_h = 5.5, 13.5
+    x1 = w - 16.0
+    x0 = max(16.0, x1 - tw - pad_x * 2)
+    y0 = max(24.0, h - 28.0)
+    rect = fitz.Rect(x0, y0, x1, y0 + box_h)
+    _visual_draw_rect(page, rect, color=(0.24, 0.28, 0.34), fill=(1, 1, 1), width=0.6)
+    _visual_insert_text(page, x0 + pad_x, y0 + 9.4, label, fontsize=fs, fontname=fontname, color=(0.24, 0.28, 0.34))
 
 
 def _stamp_case_header(page: fitz.Page, case_header: str) -> None:
@@ -2583,11 +2589,12 @@ def _stamp_annexure_badge(page: fitz.Page, label: str) -> None:
 def _apply_ocr_text_layer_if_available(
     out_doc: fitz.Document,
     scanned_page_indices: List[int],
+    requested_lang: str = "eng+hin",
 ) -> str:
     """
     Add invisible searchable text layer to scanned pages using Tesseract (if installed).
-    Never crashes when Tesseract binary is missing (e.g. Render free tier).
-    Returns human-readable status notice.
+    Supports Hindi (Devanagari) via `eng+hin` with graceful fallback to `eng` or skip.
+    Never crashes when Tesseract binary or Hindi traineddata is missing (e.g. Render free tier).
     """
     if not scanned_page_indices:
         return ""
@@ -2595,7 +2602,20 @@ def _apply_ocr_text_layer_if_available(
     if not st.get("available"):
         return f"OCR skipped: Tesseract is not installed on this server ({st.get('message', 'unavailable')})."
     langs = st.get("langs") or []
-    lang = "eng+hin" if ("eng" in langs and "hin" in langs) else ("eng" if "eng" in langs else (langs[0] if langs else "eng"))
+    req = (requested_lang or "eng+hin").strip().lower()
+    note_prefix = ""
+    if "hin" in req and "hin" in langs and "eng" in langs:
+        lang = "eng+hin"
+    elif "hin" in req and "hin" in langs and req == "hin":
+        lang = "hin"
+    elif "eng" in langs:
+        lang = "eng"
+        if "hin" in req:
+            note_prefix = "Hindi OCR traineddata not installed; fell back to English. "
+    else:
+        lang = langs[0] if langs else "eng"
+        if "hin" in req:
+            note_prefix = "Hindi OCR traineddata not installed; "
     ocr_done = 0
     for p_idx in scanned_page_indices:
         if not (0 <= p_idx < len(out_doc)):
@@ -2625,7 +2645,7 @@ def _apply_ocr_text_layer_if_available(
                 ocr_doc.close()
         except Exception as exc:
             logger.warning(json.dumps({"event": "legal_sorter_ocr_page_skip", "error": exc.__class__.__name__}))
-    return f"Searchable OCR applied to {ocr_done}/{len(scanned_page_indices)} scanned page(s) ({lang})."
+    return f"{note_prefix}Searchable OCR applied to {ocr_done}/{len(scanned_page_indices)} scanned page(s) ({lang})."
 
 
 def compress_pdf_to_target(pdf_path: str, target_mb: float) -> Tuple[bool, float, str]:
@@ -3015,7 +3035,13 @@ def build_sorted_filing_pdf(
     annexure_prefix: str = "P",
     case_header: str = "",
     enable_ocr: bool = False,
+    ocr_lang: str = "eng+hin",
     compress_to_mb: Optional[float] = None,
+    stamp_true_copy: bool = False,
+    true_copy_style: str = "corner",
+    bates_prefix: str = "",
+    fill_index_place_date: bool = False,
+    index_place: str = "Delhi",
 ) -> Dict[str, Any]:
     """
     Assemble the final sorted, paginated, bookmarked Indian Court PDF using ONE canonical
@@ -3025,9 +3051,15 @@ def build_sorted_filing_pdf(
     overrides = overrides or {}
     removed_set = set(remove_page_uids or [])
     rotate_map = {str(k): int(v) for k, v in (rotate_pages or {}).items()}
-    prefix_clean = "R" if (annexure_prefix or "").strip().upper().startswith("R") else (
-        "A" if (annexure_prefix or "").strip().upper() == "A" else "P"
-    )
+    _pfx_up = (annexure_prefix or "").strip().upper()
+    if _pfx_up.startswith("R"):
+        prefix_clean = "R"
+    elif _pfx_up == "C":
+        prefix_clean = "C"
+    elif _pfx_up == "A":
+        prefix_clean = "A"
+    else:
+        prefix_clean = "P"
     effective_groups: List[DocumentGroup] = []
     for g in ordered_groups:
         ov = overrides.get(g.group_id) or {}
@@ -3094,7 +3126,13 @@ def build_sorted_filing_pdf(
             ]
             if index_doc is not None:
                 index_doc.close()
-            index_doc, index_link_specs = _render_index_pdf_doc(index_rows, court_name=court_name, case_title=case_title)
+            index_doc, index_link_specs = _render_index_pdf_doc(
+                index_rows,
+                court_name=court_name,
+                case_title=case_title,
+                fill_place_date=fill_index_place_date,
+                index_place=index_place,
+            )
             if len(index_doc) == index_page_count:
                 break
             index_page_count = len(index_doc)
@@ -3191,26 +3229,35 @@ def build_sorted_filing_pdf(
         elif strict_index_only:
             links_added = _overlay_links_on_uploaded_index(out_doc, index_page_count, matched_targets)
 
-        # 5. Transparent post-Index pagination, optional case header, and canonical on-page Annexure Stamps
+        # 5. Transparent post-Index pagination (or Bates), optional case header, Annexure Stamps & TRUE COPY
         body_total = total_pages - index_page_count
         if enable_pagination and body_total > 0:
             for p_idx in range(index_page_count, total_pages):
-                _stamp_page_number(out_doc[p_idx], p_idx - index_page_count + 1, body_total)
+                _stamp_page_number(out_doc[p_idx], p_idx - index_page_count + 1, body_total, bates_prefix=bates_prefix)
         if case_header and body_total > 0:
             for p_idx in range(index_page_count, total_pages):
                 _stamp_case_header(out_doc[p_idx], case_header)
 
         stamped_count = 0
+        true_copy_count = 0
         for mi in manifest_items:
             p_idx0 = mi.get("stamp_page_idx0")
             annex_code = mi.get("annexure_code") or ""
             if p_idx0 is not None and annex_code and not mi["is_core_pleading"] and 0 <= p_idx0 < total_pages:
                 _stamp_annexure_badge(out_doc[p_idx0], annex_code)
                 stamped_count += 1
+            if stamp_true_copy and not mi.get("is_core_pleading") and not mi.get("is_missing") and mi.get("role") == "ANNEXURE":
+                sp1 = mi.get("start_page")
+                ep1 = mi.get("end_page")
+                if isinstance(sp1, int) and isinstance(ep1, int):
+                    for tp in range(sp1 - 1, min(ep1, total_pages)):
+                        if tp >= index_page_count:
+                            _stamp_true_copy_mark(out_doc[tp], style=true_copy_style)
+                            true_copy_count += 1
 
         ocr_notice = ""
         if enable_ocr:
-            ocr_notice = _apply_ocr_text_layer_if_available(out_doc, scanned_body_indices)
+            ocr_notice = _apply_ocr_text_layer_if_available(out_doc, scanned_body_indices, requested_lang=ocr_lang)
 
         # 6. Exact PDF Outline Bookmarks (TOC)
         if toc:
@@ -3243,4 +3290,5 @@ def build_sorted_filing_pdf(
         "compress_note": compress_note,
         "file_size_mb": final_mb,
         "stamped_annexures_count": stamped_count,
+        "true_copy_stamped_pages": true_copy_count,
     }
