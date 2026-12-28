@@ -641,21 +641,12 @@ def test_distinct_annexure_splitting_and_auth_reorder() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         # Build shuffled single merged PDF: Tracker1, ATR Letter, Tracker2, Slip1 (scan), Slip2 (scan),
         # Complaint, Index, Letter of Authorization at the VERY END!
-        slip1_pdf = _make_scan_pdf(os.path.join(tmp, "slip1.pdf"), "JE ENDORSEMENT 15/10/2026")
-        # Build a visually DISTINCT second handwritten slip (so dhash rightly treats it as separate evidence, not a dup!)
-        s2_img = Image.new("RGB", (600, 840), (245, 245, 245))
-        s2_draw = ImageDraw.Draw(s2_img)
-        s2_draw.rectangle([40, 40, 560, 260], outline=(10, 10, 10), width=4)
-        s2_draw.rectangle([90, 340, 500, 720], fill=(40, 40, 40))
-        s2_draw.text((80, 100), "EE ENDORSEMENT 16/10/2026", fill=(0, 0, 0))
-        slip2_pdf = os.path.join(tmp, "slip2.pdf")
-        s2_doc = fitz.open()
-        s2_pg = s2_doc.new_page(width=595.28, height=841.89)
-        s2_buf = io.BytesIO()
-        s2_img.save(s2_buf, format="JPEG", quality=85)
-        s2_pg.insert_image(fitz.Rect(20, 20, 575, 820), stream=s2_buf.getvalue())
-        s2_doc.save(slip2_pdf)
-        s2_doc.close()
+        slip1_pdf = _make_text_pdf(os.path.join(tmp, "slip1.pdf"), [
+            "Endorsement Slip\nComplaint No- 40094260013388\nJE field inspection 15/10/2026",
+        ])
+        slip2_pdf = _make_text_pdf(os.path.join(tmp, "slip2.pdf"), [
+            "Endorsement Slip\nComplaint No- 40094260013388\nEE remarks 16/10/2026",
+        ])
         d_s1, d_s2 = fitz.open(slip1_pdf), fitz.open(slip2_pdf)
 
         bundle = fitz.open()
@@ -707,6 +698,19 @@ def test_distinct_annexure_splitting_and_auth_reorder() -> None:
         assert [a["annexure_code"] for a in annex_items] == [
             "ANNEXURE P-1", "ANNEXURE P-2", "ANNEXURE P-3", "ANNEXURE P-4", "ANNEXURE P-5",
         ]
+        # Also verify Keep Index Labels mode ('A') emits UNIQUE sub-labels (D-1, D-2, E-1, E-2, E-3) — ZERO duplicates!
+        out_alpha = os.path.join(tmp, "out_alpha.pdf")
+        meta_a = build_sorted_filing_pdf(
+            rep["_groups"], out_alpha,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            missing_items=rep["missing_items"], skip_duplicates=True,
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="A", mode=rep["mode"],
+        )
+        codes_a = [m["annexure_code"] for m in meta_a["manifest_items"] if m["is_annexure"]]
+        assert len(codes_a) == len(set(codes_a)) == 5, f"Duplicate Annexure labels in Keep Index mode: {codes_a}"
+        assert codes_a == ["ANNEXURE D-1", "ANNEXURE D-2", "ANNEXURE E-1", "ANNEXURE E-2", "ANNEXURE E-3"], f"Got {codes_a}"
+
         doc = fitz.open(out_pdf)
         try:
             toc = doc.get_toc()
@@ -719,10 +723,138 @@ def test_distinct_annexure_splitting_and_auth_reorder() -> None:
             # Authorization page (phys p.3) must NOT be stamped
             auth_tr = doc[2].get_text("text", clip=fitz.Rect(doc[2].rect.width - 180, 0, doc[2].rect.width, 45))
             assert "ANNEXURE" not in auth_tr.upper()
+            # Every body page (phys p.2..end) MUST have Page X of M
+            body_m = len(doc) - 1
+            for bp in range(1, len(doc)):
+                assert f"Page {bp} of {body_m}" in doc[bp].get_text("text"), f"Missing Page {bp} of {body_m} on phys p.{bp+1}"
         finally:
             doc.close()
 
     print("DISTINCT_ANNEXURE_SPLITTING_AND_AUTH_REORDER_OK")
+
+
+def test_audit_strict_id_rotated_scan_and_rti_order() -> None:
+    """
+    Mandatory audit assertions:
+      1. 40094260013388 slips sit directly after Grievance 40094260013388, NEVER under ARN 207801778889.
+      2. Zero duplicate ANNEXURE labels across Index rows & on-page stamps.
+      3. 90-degree rotated image-only scanned slip STILL receives Page X of M & ANNEXURE stamp visually.
+      4. RTI Request Form 1/2 & 2/2 stay strictly consecutive ahead of Action History & Status Report.
+      5. Rendered Index table has clean 1:1 rows with zero orphan blank S.No. rows.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        idx_pdf = _make_text_pdf(os.path.join(tmp, "idx.pdf"), [
+            "INDEX\nS.No. | Particulars | Annexure | Page No.\n"
+            "1. Formal Complaint\n"
+            "2. RMS Rejection Receipt (ARN: 207801778889) | Annexure B\n"
+            "3. CM Jan Sunwai Grievance No. 40094260013388 Tracker & Slips | Annexure E\n"
+            "4. Online RTI Request (DLJBD/R/2026/62396) | Annexure F\n",
+        ])
+        comp_pdf = _make_text_pdf(os.path.join(tmp, "comp.pdf"), [
+            "BEFORE THE HON'BLE COMMISSION\nFORMAL COMPLAINT\nPrayer: Direct action.",
+        ])
+        arn_pdf = _make_text_pdf(os.path.join(tmp, "arn.pdf"), [
+            "Details Of Application Status:\nARN: 207801778889\nRejected.",
+        ])
+        # Unrelated zero-ID scan placed RIGHT AFTER ARN 207801778889 MUST NOT attach to Annexure B!
+        rot_scan_path = os.path.join(tmp, "rot90_scan.pdf")
+        rimg = Image.new("RGB", (600, 840), (242, 242, 242))
+        rd = ImageDraw.Draw(rimg)
+        rd.rectangle([50, 90, 520, 140], fill=(30, 30, 30))
+        rd.rectangle([50, 200, 480, 240], fill=(30, 30, 30))
+        rdoc = fitz.open()
+        rpg = rdoc.new_page(width=595.28, height=841.89)
+        rbuf = io.BytesIO()
+        rimg.save(rbuf, format="JPEG", quality=85)
+        rpg.insert_image(fitz.Rect(10, 10, 585, 830), stream=rbuf.getvalue())
+        rpg.set_rotation(90)
+        rdoc.save(rot_scan_path)
+        rdoc.close()
+
+        # Slip with explicit 40094260013388 placed right after ARN to prove strict ID-based placement!
+        slip_a = _make_text_pdf(os.path.join(tmp, "slip_a.pdf"), [
+            "Handwritten Endorsement\nComplaint No- 40094260013388\nNote 1",
+        ])
+        slip_b = _make_text_pdf(os.path.join(tmp, "slip_b.pdf"), [
+            "Handwritten Endorsement\nComplaint No- 40094260013388\nNote 2",
+        ])
+        grv_pdf = _make_text_pdf(os.path.join(tmp, "grv.pdf"), [
+            "Complaint Code : 40094260013388\nStatus: Active\n1/2",
+        ])
+        # Out-of-order RTI pages: Action History & Status FIRST, then Form 1/2, then Form 2/2!
+        rti_hist = _make_text_pdf(os.path.join(tmp, "rti_hist.pdf"), [
+            "Action History of RTI Request No. DLJBD/R/2026/62396\nForwarded to PIO",
+        ])
+        rti_stat = _make_text_pdf(os.path.join(tmp, "rti_stat.pdf"), [
+            "RTI Online\nOnline RTI Application Status Form\nRegistration Number\nDLJBD/R/2026/62396",
+        ])
+        rti_form = _make_text_pdf(os.path.join(tmp, "rti_form.pdf"), [
+            "Online RTI Request Form Details\nRegistration Number\nDLJBD/R/2026/62396\n1/2",
+            "5. Please provide official rules and guidelines.\nOnline RTI Information System\n2/2",
+        ])
+
+        rep = analyze_legal_bundle([
+            {"filename": "idx.pdf", "path": idx_pdf},
+            {"filename": "comp.pdf", "path": comp_pdf},
+            {"filename": "arn.pdf", "path": arn_pdf},
+            {"filename": "rot90_scan.pdf", "path": rot_scan_path},
+            {"filename": "slip_a.pdf", "path": slip_a},
+            {"filename": "slip_b.pdf", "path": slip_b},
+            {"filename": "grv.pdf", "path": grv_pdf},
+            {"filename": "rti_hist.pdf", "path": rti_hist},
+            {"filename": "rti_stat.pdf", "path": rti_stat},
+            {"filename": "rti_form.pdf", "path": rti_form},
+        ], use_ai=False)
+
+        out_pdf = os.path.join(tmp, "audit_out.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            missing_items=rep["missing_items"], skip_duplicates=True,
+            enable_pagination=True, replace_index=True,
+            stamp_annexures=True, annexure_prefix="A", mode=rep["mode"],
+        )
+
+        # 1. Both 40094260013388 slips sit directly after Grievance 40094260013388, NEVER under ARN 207801778889!
+        manifest = meta["manifest_items"]
+        annex_codes = [m["annexure_code"] for m in manifest if m["is_annexure"]]
+        assert len(annex_codes) == len(set(annex_codes)), f"Duplicate ANNEXURE codes found: {annex_codes}"
+        assert any(m["annexure_code"] == "ANNEXURE B" for m in manifest)
+        # Zero-ID rot90_scan.pdf must NOT be attached under ANNEXURE B!
+        arn_items = [m for m in manifest if "207801778889" in m["title"] or m["annexure_code"].startswith("ANNEXURE B")]
+        assert len(arn_items) == 1, f"Zero-ID scan was wrongly attached under ARN 207801778889: {arn_items}"
+        e_items = [m for m in manifest if m["annexure_code"].startswith("ANNEXURE E")]
+        assert [m["annexure_code"] for m in e_items] == ["ANNEXURE E-1", "ANNEXURE E-2", "ANNEXURE E-3"], f"Got {e_items}"
+        assert e_items[0]["s_no"] == "3a" and "Portal Tracker" in e_items[0]["title"]
+        assert "Both Handwritten" not in e_items[0]["title"]
+
+        # 2. Check rotated 90-degree scan (extra at end) got Page X of M visually in its rotated rect!
+        doc = fitz.open(out_pdf)
+        try:
+            body_m = len(doc) - 1
+            for bp in range(1, len(doc)):
+                assert f"Page {bp} of {body_m}" in doc[bp].get_text("text"), f"Missing Page {bp} of {body_m} on phys p.{bp+1} (rot={doc[bp].rotation})"
+
+            # 3. RTI Request Form 1/2 and 2/2 MUST be strictly consecutive ahead of Action History & Status Report!
+            rti_entry = [m for m in manifest if "62396" in m["title"]][0]
+            rti_pages = [doc[p - 1].get_text("text") for p in range(rti_entry["start_page"], rti_entry["end_page"] + 1)]
+            assert len(rti_pages) == 4
+            assert "Online RTI Request Form Details" in rti_pages[0]
+            assert "5. Please provide official rules" in rti_pages[1]
+            assert "Action History of RTI Request" in rti_pages[2]
+            assert "Application Status Form" in rti_pages[3]
+
+            # 4. Index table has clean 1:1 rows with zero orphan blank S.No. rows
+            idx_tables = doc[0].find_tables()
+            assert idx_tables.tables, "No table rendered on Index page"
+            tbl_rows = idx_tables.tables[0].extract()
+            for r in tbl_rows[1:]:
+                assert (r[0] or "").strip(), f"Orphan row with blank S.No. found in Index table: {r}"
+            assert len(tbl_rows) - 1 == len(manifest)
+        finally:
+            doc.close()
+
+    print("AUDIT_STRICT_ID_ROTATED_SCAN_AND_RTI_ORDER_OK")
 
 
 if __name__ == "__main__":
@@ -734,4 +866,5 @@ if __name__ == "__main__":
     test_six_efiling_features()
     test_advocate_pleading_vs_annexure_and_manifest_sync()
     test_distinct_annexure_splitting_and_auth_reorder()
+    test_audit_strict_id_rotated_scan_and_rti_order()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")

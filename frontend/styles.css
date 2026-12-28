@@ -2723,12 +2723,23 @@ html, body {
 }
 
 .ls-warn-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 0.82rem;
   padding: 7px 10px;
   border-radius: 6px;
   border: 1px solid var(--warn-border);
   background: var(--warn-bg);
   color: var(--warn-text);
+}
+
+.ls-warn-item.resolved {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
 }
 
 .ls-warn-item.error {

@@ -2279,13 +2279,38 @@
       }
       if (warnBox) {
         if (warnings.length) {
+          const dupsList = Array.isArray(data.duplicates) ? data.duplicates : [];
+          let dupIdxCursor = 0;
           warnBox.innerHTML = warnings
             .map((w) => {
               const sev = w.severity === "error" ? "error" : (w.severity === "info" ? "info" : "");
-              return `<div class="ls-warn-item ${sev}">${escHtml(w.message)}</div>`;
+              if (w.code === "DUPLICATE_PAGE") {
+                const uid = w.page_uid || (dupsList[dupIdxCursor] && dupsList[dupIdxCursor].page_uid) || "";
+                dupIdxCursor++;
+                const removed = uid && pendingRemoveUids.has(uid);
+                return `<div class="ls-warn-item ${removed ? "resolved" : sev}" data-dup-uid="${escHtml(uid)}">
+                  <span>${removed ? "✓ Removed from final PDF: " : ""}${escHtml(w.message)}</span>
+                  ${uid ? `<button type="button" class="btn btn-secondary btn-xs em-btn-rm-dup" data-uid="${escHtml(uid)}">${removed ? "Undo" : "Remove Duplicate"}</button>` : ""}
+                </div>`;
+              }
+              return `<div class="ls-warn-item ${sev}"><span>${escHtml(w.message)}</span></div>`;
             })
             .join("");
           warnBox.className = "ls-warnings";
+          warnBox.querySelectorAll(".em-btn-rm-dup").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const uid = btn.dataset.uid;
+              if (!uid) return;
+              if (pendingRemoveUids.has(uid)) {
+                pendingRemoveUids.delete(uid);
+                setStatus("Restored duplicate page (note: Auto-Sort still skips exact duplicates unless unchecked).", "info");
+              } else {
+                pendingRemoveUids.add(uid);
+                setStatus("Duplicate page queued for removal on next Download ✓", "ok");
+              }
+              renderHomeSortReport(data, totalPages);
+            });
+          });
         } else {
           warnBox.innerHTML = `<div class="em-sort-ok-line">No missing documents, duplicates, or extra files detected.</div>`;
           warnBox.className = "";

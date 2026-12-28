@@ -889,6 +889,9 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
             prev_sub = _detect_doc_subtype(cur_group.pages[-1])
             if role in strong_split_roles and role != cur_group.role and conf >= 0.88:
                 start_new = True
+            elif re.match(r"^(?:handwritten\s+|field\s+)?(?:endorsement|inspection\s+slip|note\s+sheet)\b", first_line, re.I):
+                # Distinct endorsement / inspection slips sharing a Complaint ID always stay separate Annexures
+                start_new = True
             elif curr_sub != prev_sub and not (curr_sub == "generic" and prev_sub == "generic"):
                 # Split when format changes (e.g. Portal Tracker vs Official ATR Letter vs Map)
                 start_new = True
@@ -994,6 +997,9 @@ def detect_duplicates(groups: List[DocumentGroup]) -> List[Dict[str, str]]:
                 warnings.append({
                     "code": "DUPLICATE_PAGE",
                     "severity": "warning",
+                    "page_uid": pg.page_uid,
+                    "source_name": pg.source_name,
+                    "source_page": pg.source_page_index + 1,
                     "message": f"Duplicate page detected: {ref_label} matches {pg.duplicate_of} (exact text).",
                 })
                 continue
@@ -1010,6 +1016,9 @@ def detect_duplicates(groups: List[DocumentGroup]) -> List[Dict[str, str]]:
                     warnings.append({
                         "code": "DUPLICATE_PAGE",
                         "severity": "warning",
+                        "page_uid": pg.page_uid,
+                        "source_name": pg.source_name,
+                        "source_page": pg.source_page_index + 1,
                         "message": f"Near-duplicate scan detected: {ref_label} matches {matched_ref}.",
                     })
                     continue
@@ -1050,7 +1059,7 @@ def _classify_with_gemini_batch(groups: List[DocumentGroup]) -> Tuple[bool, Dict
         "Notes:\n"
         "- Fill index_rows ONLY if an INDEX group is present and lists filing rows.\n"
         "- For ANNEXURE groups, provide a crisp human-readable title (e.g. 'Sale Deed', 'Legal Notice', 'Speed Post Receipt').\n"
-        "- For handwritten/scanned slips, carefully transcribe any visible Complaint/Grievance/FIR/RTI/ARN ID into group_key with NO spaces inside digits (e.g. '40094260013388').\n"
+        "- For handwritten/scanned slips, carefully inspect the image for ANY Complaint No., Grievance No., ARN, FIR, or RTI ID (e.g. 'Complaint No- 40094260013388'), transcribe it with NO spaces inside digits into group_key AND include it in title. If NO ID is visible, leave group_key empty.\n"
         "- Never invent missing details.\n"
     ]
 
@@ -1778,14 +1787,9 @@ def _sort_groups(
                     token_doc_freq[tk] = token_doc_freq.get(tk, 0) + 1
             common_tokens = {tk for tk, cnt in token_doc_freq.items() if cnt >= 4}
 
-            # Associate scanned/handwritten slips inside the same source PDF immediately following
-            # a digital portal tracker/letter when they lack their own distinct text ID.
-            # They STAY separate groups (separate Annexures!) while inheriting their parent tracker's Index row!
-            last_matched_row_idx: Optional[int] = None
-            last_matched_file: Optional[str] = None
+            # STRICT ID-BASED MATCHING: NEVER attach a scanned_slip or official_letter to a
+            # preceding Index row that does not share its explicit Complaint/Grievance/ARN/RTI ID!
             for g in other_groups:
-                is_bare_scan = bool(g.pages and g.pages[0].is_scanned and len((g.pages[0].text or "").strip()) < 25)
-                cur_file = g.pages[0].file_id if g.pages else ""
                 best_sc = 0.0
                 best_r_idx: Optional[int] = None
                 for r_idx, row in enumerate(rows):
@@ -1798,13 +1802,6 @@ def _sort_groups(
                         best_r_idx = r_idx
                 if best_r_idx is not None and best_sc >= 22.0:
                     row_to_groups.setdefault(best_r_idx, []).append(g)
-                    used_gids.add(g.group_id)
-                    last_matched_row_idx = best_r_idx
-                    last_matched_file = cur_file
-                elif is_bare_scan and last_matched_row_idx is not None and cur_file == last_matched_file:
-                    # Keep adjacent scanned endorsement slip ordered right after its preceding tracker row
-                    # as its OWN SEPARATE Annexure (never merged into the tracker pages!).
-                    row_to_groups.setdefault(last_matched_row_idx, []).append(g)
                     used_gids.add(g.group_id)
 
             def _subtype_title(sub_g: DocumentGroup, base_part: str, slip_num: int, total_subs: int) -> str:
@@ -1865,10 +1862,14 @@ def _sort_groups(
                         buckets.append(gg)
 
                     buckets.sort(key=_sub_sort_key)
-                    # Ensure primary portal form/tracker starts before action history pages inside its bucket
+                    # Strict internal multi-page order:
+                    #   (0) Form Details 1/2 -> 2/2 (never split apart!)
+                    #   (1) Action History
+                    #   (2) Status Report
+                    #   (3) Other portal pages
                     for b in buckets:
                         if _detect_doc_subtype(b.pages[0]) == "portal_tracker" and len(b.pages) > 1:
-                            b.pages.sort(key=lambda pg: (0 if ("form details" in pg.text[:140].lower() or "complaint code" in pg.text[:140].lower()) else 1, pg.source_page_index))
+                            b.pages = _order_pages_within_portal_group(b.pages)
 
                     total_subs = len(buckets)
                     slip_counter = 0
@@ -2145,6 +2146,58 @@ def _insert_link_text(
         page.insert_textbox(rect, str(text).replace("₹", "Rs. "), fontsize=fontsize, fontname="tibo" if bold else "tiro", color=(0.11, 0.23, 0.44))
 
 
+def _order_pages_within_portal_group(pages: List[ExtractedPage]) -> List[ExtractedPage]:
+    """
+    Sort multi-page portal documents strictly by:
+      1. Sub-document type: Form Details (0) -> Action History (1) -> Status Report (2) -> Other (3)
+      2. Continuation page footer fraction (1/2 immediately followed by 2/2, never split apart!)
+    """
+    def _subdoc_rank(text: str) -> Optional[int]:
+        head = (text or "")[:360].lower()
+        if any(k in head for k in (
+            "online rti request form", "online rti appeal form", "form details",
+            "complaint code", "applicant's details", "track application status",
+        )):
+            return 0
+        if "action history" in head:
+            return 1
+        if any(k in head for k in (
+            "application status form", "online rti application status",
+            "status report", "print status", "details of application status",
+        )):
+            return 2
+        return None
+
+    # First pass: determine each page's subdoc rank, inheriting rank across continuation pages (e.g. 2/2)
+    items: List[Tuple[int, str, int, int, ExtractedPage]] = []
+    # Keep track of active subdoc rank per source file AND global previous rank when merged into 1 PDF
+    prev_rank = 3
+    prev_file = ""
+    prev_frac: Optional[Tuple[int, int]] = None
+    for idx, pg in enumerate(pages):
+        own_rank = _subdoc_rank(pg.text)
+        frac = _extract_page_fraction(pg.text)
+        if own_rank is not None:
+            rank = own_rank
+        elif prev_frac and frac and frac[1] == prev_frac[1] and frac[0] == prev_frac[0] + 1 and pg.file_id == prev_file:
+            rank = prev_rank
+        else:
+            # Also check if a continuation page starts mid-numbered item (e.g. "5. Please provide...")
+            first_ln = next((ln.strip() for ln in (pg.text or "").splitlines() if ln.strip()), "")
+            if first_ln and (first_ln[0].islower() or re.match(r"^\d{1,2}\.\s+[A-Z]", first_ln)):
+                rank = prev_rank if pg.file_id == prev_file else 3
+            else:
+                rank = 3
+        page_num = frac[0] if frac else (idx + 1)
+        items.append((rank, pg.source_name, page_num, pg.source_page_index, pg))
+        prev_rank = rank
+        prev_file = pg.file_id
+        prev_frac = frac
+
+    items.sort(key=lambda tup: (tup[0], tup[1], tup[2], tup[3]))
+    return [tup[4] for tup in items]
+
+
 def _render_index_pdf_doc(
     rows: List[Dict[str, Any]],
     *,
@@ -2198,13 +2251,13 @@ def _render_index_pdf_doc(
 
     sig_reserve = 78.0
     for r in rows:
-        part_txt = str(r.get("particulars") or "")
-        annex_txt = str(r.get("annexure") or "")
-        page_txt = str(r.get("page_no") or "")
+        part_txt = " ".join(str(r.get("particulars") or "").split()).strip()
+        annex_txt = " ".join(str(r.get("annexure") or "").split()).strip()
+        page_txt = " ".join(str(r.get("page_no") or "").split()).strip()
         target_p1 = r.get("target_page_1based")
         clickable = isinstance(target_p1, int) and target_p1 >= 1
 
-        row_h = max(26.0, estimate_block_height(part_txt, col_w[1] - 20.0, fontsize=10.0, line_height=1.32) + 12.0)
+        row_h = max(26.0, estimate_block_height(part_txt, col_w[1] - 18.0, fontsize=9.8, line_height=1.34) + 14.0)
         if y + row_h > A4_HEIGHT_PT - mb - sig_reserve:
             page = doc.new_page(width=A4_WIDTH_PT, height=A4_HEIGHT_PT)
             page_idx += 1
@@ -2214,15 +2267,15 @@ def _render_index_pdf_doc(
         for ci in range(1, 4):
             page.draw_line((col_x[ci], y), (col_x[ci], y + row_h), color=(0, 0, 0), width=0.55)
 
-        r_sno = fitz.Rect(col_x[0] + 2, y + 5, col_x[0] + col_w[0] - 2, y + row_h - 2)
-        r_part = fitz.Rect(col_x[1] + 6, y + 5, col_x[1] + col_w[1] - 6, y + row_h - 2)
-        r_annex = fitz.Rect(col_x[2] + 2, y + 5, col_x[2] + col_w[2] - 2, y + row_h - 2)
-        r_page = fitz.Rect(col_x[3] + 2, y + 5, col_x[3] + col_w[3] - 2, y + row_h - 2)
+        r_sno = fitz.Rect(col_x[0] + 2, y + 6, col_x[0] + col_w[0] - 2, y + row_h - 3)
+        r_part = fitz.Rect(col_x[1] + 6, y + 6, col_x[1] + col_w[1] - 6, y + row_h - 3)
+        r_annex = fitz.Rect(col_x[2] + 2, y + 6, col_x[2] + col_w[2] - 2, y + row_h - 3)
+        r_page = fitz.Rect(col_x[3] + 2, y + 6, col_x[3] + col_w[3] - 2, y + row_h - 3)
 
-        insert_rich_text(page, r_sno, str(r.get("s_no", "") or "—"), fontsize=9.8, align="center")
-        _insert_link_text(page, r_part, part_txt, fontsize=10.0, align="left", is_link=clickable, line_height=1.30)
-        _insert_link_text(page, r_annex, annex_txt or "—", fontsize=9.5, align="center", is_link=bool(clickable and annex_txt))
-        _insert_link_text(page, r_page, page_txt, fontsize=10.0, bold=True, align="center", is_link=clickable)
+        insert_rich_text(page, r_sno, str(r.get("s_no", "") or "—"), fontsize=9.5, align="center")
+        _insert_link_text(page, r_part, part_txt, fontsize=9.8, align="left", is_link=clickable, line_height=1.32)
+        _insert_link_text(page, r_annex, annex_txt or "—", fontsize=9.0, align="center", is_link=bool(clickable and annex_txt))
+        _insert_link_text(page, r_page, page_txt, fontsize=9.5, bold=True, align="center", is_link=clickable)
 
         if clickable:
             link_specs.append({"index_page": page_idx, "rect": fitz.Rect(col_x[1] + 2, y + 1, col_x[1] + col_w[1] - 2, y + row_h - 1), "target_page_1based": target_p1, "cell": "particulars"})
@@ -2312,8 +2365,30 @@ def _overlay_links_on_uploaded_index(
     return added
 
 
+def _visual_insert_text(page: fitz.Page, vx: float, vy: float, text: str, **kwargs) -> None:
+    """Insert text in VISUAL page coordinates regardless of PDF rotation (0/90/180/270)."""
+    rot = int(page.rotation or 0) % 360
+    if rot == 0:
+        page.insert_text(fitz.Point(vx, vy), text, **kwargs)
+    else:
+        pt = fitz.Point(vx, vy) * page.derotation_matrix
+        page.insert_text(pt, text, rotate=rot, **kwargs)
+
+
+def _visual_draw_rect(page: fitz.Page, visual_rect: fitz.Rect, **kwargs) -> None:
+    """Draw rectangle in VISUAL page coordinates regardless of PDF rotation (0/90/180/270)."""
+    rot = int(page.rotation or 0) % 360
+    if rot == 0:
+        page.draw_rect(visual_rect, **kwargs)
+    else:
+        p1 = fitz.Point(visual_rect.x0, visual_rect.y0) * page.derotation_matrix
+        p2 = fitz.Point(visual_rect.x1, visual_rect.y1) * page.derotation_matrix
+        unrot = fitz.Rect(min(p1.x, p2.x), min(p1.y, p2.y), max(p1.x, p2.x), max(p1.y, p2.y))
+        page.draw_rect(unrot, **kwargs)
+
+
 def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
-    """Render tiny, transparent, non-obstructive page number in top-right margin (no filled box)."""
+    """Render tiny, transparent, non-obstructive page number in VISUAL top-right margin (all rotations)."""
     label = f"Page {current} of {total}"
     w = page.rect.width
     fs = 8.5
@@ -2321,8 +2396,10 @@ def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
     tw = fitz.get_text_length(label, fontname=fontname, fontsize=fs)
     x = max(14.0, w - 14.0 - tw)
     y = 13.5  # Safe top margin strip (<= 18pt height), zero background rectangle
-    page.insert_text(
-        fitz.Point(x, y),
+    _visual_insert_text(
+        page,
+        x,
+        y,
         label,
         fontsize=fs,
         fontname=fontname,
@@ -2331,12 +2408,14 @@ def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
 
 
 def _stamp_case_header(page: fitz.Page, case_header: str) -> None:
-    """Render optional minimal top-left case number header opposite the page number (no filled box)."""
+    """Render optional minimal top-left case number header opposite the page number (all rotations)."""
     clean = " ".join(str(case_header or "").split()).strip()[:64]
     if not clean:
         return
-    page.insert_text(
-        fitz.Point(14.0, 13.5),
+    _visual_insert_text(
+        page,
+        14.0,
+        13.5,
         clean,
         fontsize=8.0,
         fontname="helv",
@@ -2345,7 +2424,7 @@ def _stamp_case_header(page: fitz.Page, case_header: str) -> None:
 
 
 def _stamp_annexure_badge(page: fitz.Page, label: str) -> None:
-    """Stamp ANNEXURE P-1 / R-1 cleanly at top-right BELOW the transparent page number strip."""
+    """Stamp ANNEXURE P-1 / R-1 / D-1 cleanly at VISUAL top-right BELOW page number (all rotations)."""
     clean = " ".join(str(label or "").upper().split()).strip()[:28]
     if not clean:
         return
@@ -2359,8 +2438,8 @@ def _stamp_annexure_badge(page: fitz.Page, label: str) -> None:
     x0 = max(14.0, x1 - tw - pad_x * 2)
     y0 = 20.0  # Strictly below y=13.5 page number baseline
     rect = fitz.Rect(x0, y0, x1, y0 + box_h)
-    page.draw_rect(rect, color=(0.12, 0.16, 0.24), fill=(1, 1, 1), width=0.75)
-    page.insert_text(fitz.Point(x0 + pad_x, y0 + 10.6), clean, fontsize=fs, fontname=fontname, color=(0.12, 0.16, 0.24))
+    _visual_draw_rect(page, rect, color=(0.12, 0.16, 0.24), fill=(1, 1, 1), width=0.75)
+    _visual_insert_text(page, x0 + pad_x, y0 + 10.6, clean, fontsize=fs, fontname=fontname, color=(0.12, 0.16, 0.24))
 
 
 def _apply_ocr_text_layer_if_available(
@@ -2556,7 +2635,13 @@ def _build_canonical_manifest(
         group_phys[g.group_id] = (p_start, p_end)
         cur = p_end + 1
 
-    # Assign sequential annexure codes strictly to non-core supporting annexures (NEVER Core Pleadings!)
+    # Assign UNIQUE annexure codes strictly to non-core supporting annexures (NEVER Core Pleadings, ZERO duplicates!)
+    row_sub_counts: Dict[int, int] = {}
+    for g in body_groups:
+        if g.role not in CORE_PLEADING_ROLES and g.matched_index_row is not None:
+            row_sub_counts[g.matched_index_row] = row_sub_counts.get(g.matched_index_row, 0) + 1
+    row_sub_seen: Dict[int, int] = {}
+    used_codes: set[str] = set()
     group_annex_code: Dict[str, str] = {}
     annex_seq = 0
     for g in body_groups:
@@ -2570,17 +2655,33 @@ def _build_canonical_manifest(
             continue
         if stamp_annexures and prefix_clean in ("P", "R"):
             annex_seq += 1
-            group_annex_code[g.group_id] = f"ANNEXURE {prefix_clean}-{annex_seq}"
+            cand = f"ANNEXURE {prefix_clean}-{annex_seq}"
         else:
             raw_code = (g.index_annexure or g.annexure_label) if strict_index_only else g.annexure_label
             if raw_code:
-                group_annex_code[g.group_id] = _canonical_annexure_code(raw_code)
+                base_code = _canonical_annexure_code(raw_code)
+                if strict_index_only and g.matched_index_row is not None and row_sub_counts.get(g.matched_index_row, 1) > 1:
+                    sub_n = row_sub_seen.get(g.matched_index_row, 0) + 1
+                    row_sub_seen[g.matched_index_row] = sub_n
+                    cand = f"{base_code}-{sub_n}"
+                else:
+                    cand = base_code
             elif not strict_index_only:
                 annex_seq += 1
-                group_annex_code[g.group_id] = f"ANNEXURE {prefix_clean}-{annex_seq}"
+                cand = f"ANNEXURE {prefix_clean}-{annex_seq}"
             else:
                 # Strict Mode A: do not invent an Annexure label if the uploaded Index row had none
-                group_annex_code[g.group_id] = ""
+                cand = ""
+        # Final uniqueness guarantee: NEVER emit duplicate ANNEXURE codes!
+        if cand:
+            uniq = cand
+            dup_n = 2
+            while uniq in used_codes:
+                uniq = f"{cand}-{dup_n}"
+                dup_n += 1
+            used_codes.add(uniq)
+            cand = uniq
+        group_annex_code[g.group_id] = cand
 
     manifest: List[Dict[str, Any]] = []
     if strict_index_only:
