@@ -24,7 +24,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.legal_sorter import analyze_legal_bundle, build_sorted_filing_pdf
+from backend.legal_sorter import (
+    analyze_legal_bundle,
+    build_sorted_filing_pdf,
+    compress_pdf_to_target,
+    sanitize_pdf_filename,
+)
 from backend.main import JOBS, app
 
 
@@ -385,10 +390,146 @@ def test_spaced_digit_id_grouping() -> None:
     print("SPACED_DIGIT_ID_GROUPING_OK")
 
 
+def test_six_efiling_features() -> None:
+    # 1. Sanitizer checks
+    assert sanitize_pdf_filename('A/B:C*D?"E<F>G|H v/s I') == "A B C D E F G H vs I.pdf"
+    long_fn = sanitize_pdf_filename("X" * 120 + " vs " + "Y" * 50)
+    assert long_fn.endswith(".pdf") and len(long_fn) <= 80
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 2. Two-party boilerplate stripping -> "Ramesh Kumar vs Mohan Lal.pdf"
+        case_pdf = _make_text_pdf(os.path.join(tmp, "case.pdf"), [
+            "BEFORE THE HON'BLE HIGH COURT OF DELHI\n"
+            "Shri Ramesh Kumar, S/o Late Ram Lal, R/o House 12, Delhi ... Petitioner\n"
+            "Versus\n"
+            "M/s Mohan Lal Enterprises, Through its Director, Mumbai ... Respondent\n"
+            "WRIT PETITION\nPrayer: Allow petition.\nVerification: Verified at Delhi.",
+        ])
+        blank_img = Image.new("RGB", (600, 840), (255, 255, 255))
+        blank_pdf = os.path.join(tmp, "blank.pdf")
+        bdoc = fitz.open()
+        bp = bdoc.new_page(width=595.28, height=841.89)
+        bbuf = io.BytesIO()
+        blank_img.save(bbuf, format="JPEG", quality=80)
+        bp.insert_image(fitz.Rect(0, 0, 595.28, 841.89), stream=bbuf.getvalue())
+        bdoc.save(blank_pdf)
+        bdoc.close()
+
+        # Landscape suspect page
+        land_pdf = os.path.join(tmp, "landscape.pdf")
+        ldoc = fitz.open()
+        lp = ldoc.new_page(width=841.89, height=595.28)
+        lp.insert_textbox(fitz.Rect(40, 40, 800, 550), "ANNEXURE P-1\nSITE PLAN MAP\nDated 12.05.2025", fontsize=12)
+        ldoc.save(land_pdf)
+        ldoc.close()
+
+        rep = analyze_legal_bundle([
+            {"filename": "case.pdf", "path": case_pdf},
+            {"filename": "blank.pdf", "path": blank_pdf},
+            {"filename": "landscape.pdf", "path": land_pdf},
+        ], use_ai=False)
+        fm = rep["filing_meta"]
+        assert fm["output_filename"] == "Ramesh Kumar vs Mohan Lal Enterprises.pdf", f"Got {fm}"
+        assert fm["petitioner_name"] == "Ramesh Kumar"
+        assert fm["respondent_name"] == "Mohan Lal Enterprises"
+
+        comp = rep["compliance"]
+        assert len(comp["blank_pages"]) == 1, f"Expected 1 blank page: {comp}"
+        assert len(comp["rotated_suspect_pages"]) == 1, f"Expected 1 landscape suspect: {comp}"
+        assert comp["has_verification_cue"] is True
+
+        # 3. Single-party doc -> "Sunil Verma Affidavit.pdf"
+        aff_pdf = _make_text_pdf(os.path.join(tmp, "aff.pdf"), [
+            "AFFIDAVIT\nI, Sunil Verma, S/o Shri Raj Verma, aged 35 years, residing at Delhi, do hereby solemnly affirm on oath.",
+        ])
+        rep_sp = analyze_legal_bundle([{"filename": "aff.pdf", "path": aff_pdf}], use_ai=False)
+        assert rep_sp["filing_meta"]["output_filename"] == "Sunil Verma Affidavit.pdf", f"Got {rep_sp['filing_meta']}"
+
+        # 4. Fallback filename when no party/doc pattern & AI off
+        misc_pdf = _make_text_pdf(os.path.join(tmp, "misc.pdf"), [
+            "Some random notes with no dispute title or instrument type anywhere inside.",
+        ])
+        rep_fb = analyze_legal_bundle([{"filename": "misc.pdf", "path": misc_pdf}], use_ai=False)
+        assert rep_fb["filing_meta"]["output_filename"] == "sorted_court_filing.pdf"
+
+        # 5. Build with blank removal, auto-rotate, bulk annexure stamp (R-1), case header & OCR graceful check
+        out_path = os.path.join(tmp, "out_features.pdf")
+        blank_uid = comp["blank_pages"][0]["page_uid"]
+        rot_uid = comp["rotated_suspect_pages"][0]["page_uid"]
+        meta = build_sorted_filing_pdf(
+            rep["_groups"],
+            out_path,
+            court_name=rep["court_name"],
+            case_title=rep["case_title"],
+            remove_page_uids=[blank_uid],
+            rotate_pages={rot_uid: 90},
+            stamp_annexures=True,
+            annexure_prefix="R",
+            case_header="WP (C) 456/2026",
+            enable_ocr=True,
+            mode=rep["mode"],
+        )
+        # Blank removed -> 1 Index + 1 case + 1 landscape = 3 pages
+        assert meta["total_pages"] == 3, f"Expected 3 pages after blank removal, got {meta['total_pages']}"
+        assert meta["stamped_annexures_count"] == 1
+        d_out = fitz.open(out_path)
+        try:
+            body_text_all = "\n".join(d_out[i].get_text("text") for i in range(1, len(d_out)))
+            assert "WP (C) 456/2026" in body_text_all
+            assert "ANNEXURE R-1" in body_text_all
+        finally:
+            d_out.close()
+
+        # 6. Compression helper on a heavy noisy raster PDF
+        heavy_pdf = os.path.join(tmp, "heavy.pdf")
+        rng_img = Image.effect_noise((1800, 2400), 40).convert("RGB")
+        hdoc = fitz.open()
+        hp = hdoc.new_page(width=595.28, height=841.89)
+        hbuf = io.BytesIO()
+        rng_img.save(hbuf, format="PNG")
+        hp.insert_image(fitz.Rect(0, 0, 595.28, 841.89), stream=hbuf.getvalue())
+        hdoc.save(heavy_pdf)
+        hdoc.close()
+        orig_sz = os.path.getsize(heavy_pdf)
+        did_comp, final_mb, note = compress_pdf_to_target(heavy_pdf, target_mb=0.35)
+        new_sz = os.path.getsize(heavy_pdf)
+        assert did_comp and new_sz < orig_sz, f"Expected compression: {orig_sz} -> {new_sz} ({note})"
+
+        # 7. FastAPI TestClient exposes X-Output-Filename + Content-Disposition with smart name
+        tc = TestClient(app)
+        with open(case_pdf, "rb") as f:
+            ra = tc.post(
+                "/api/legal-sort/analyze",
+                data={"use_ai": "false"},
+                files=[("files", ("case.pdf", f.read(), "application/pdf"))],
+                headers={"Origin": "https://emunshi-in.web.app"},
+            )
+        assert ra.status_code == 200
+        adata = ra.json()
+        assert adata["filing_meta"]["output_filename"] == "Ramesh Kumar vs Mohan Lal Enterprises.pdf"
+        rb = tc.post(
+            "/api/legal-sort/build",
+            json={
+                "job_id": adata["job_id"],
+                "enable_ocr": True,
+                "case_header": "WP (C) 456/2026",
+            },
+            headers={"Origin": "https://emunshi-in.web.app"},
+        )
+        assert rb.status_code == 200
+        assert rb.headers.get("x-output-filename") == "Ramesh Kumar vs Mohan Lal Enterprises.pdf"
+        assert "Ramesh Kumar vs Mohan Lal Enterprises.pdf" in (rb.headers.get("content-disposition") or "")
+        assert "X-Output-Filename" in (rb.headers.get("access-control-expose-headers") or "")
+        assert rb.headers.get("x-zero-retention-deleted") == "true"
+
+    print("SIX_EFILING_FEATURES_OK")
+
+
 if __name__ == "__main__":
     test_mode_b_auto_index_links_and_toc_sync()
     test_mode_a_numbered_index_strict_toc_and_links()
     test_mode_a_unnumbered_index_no_invented_prefixes()
     test_offline_fallback_and_api_roundtrip()
     test_spaced_digit_id_grouping()
+    test_six_efiling_features()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")

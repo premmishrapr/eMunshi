@@ -536,6 +536,10 @@
     let dlResetTimer = null;
     let scanEpoch = 0;
     let resumeState = null; // { startFileIdx, startPageIdx, lastLabel }
+    let lastCompliance = null;
+    let lastFilingMeta = null;
+    let pendingRemoveUids = new Set();
+    let pendingRotateMap = {};
 
     function renderShell() {
       const curPreset = ($("presetId") && $("presetId").value) || "district";
@@ -622,6 +626,29 @@
               <input id="emOptSkipIndex" type="checkbox" checked />
               <div><div class="toggle-title" id="emOptSkipTitle">${escHtml(L("optSkipIdxTitle"))}</div><div class="toggle-sub" id="emOptSkipSub">${escHtml(L("optSkipIdxSub"))}</div></div>
             </label>
+            <label class="toggle-card">
+              <input id="emOptCompress" type="checkbox" />
+              <div><div class="toggle-title" id="emOptCompressTitle">Compress to fit court limit (20 MB)</div><div class="toggle-sub">Shrinks heavy scan images while keeping text readable</div></div>
+            </label>
+            <label class="toggle-card">
+              <input id="emOptOcr" type="checkbox" />
+              <div><div class="toggle-title" id="emOptOcrTitle">Make PDF Searchable (OCR)</div><div class="toggle-sub">Adds invisible text layer to scans if Tesseract is available</div></div>
+            </label>
+            <label class="toggle-card">
+              <input id="emOptStampAnnex" type="checkbox" />
+              <div><div class="toggle-title">Stamp All Annexures</div><div class="toggle-sub">Sequential top-right stamp on each annexure start page</div></div>
+            </label>
+          </div>
+
+          <div class="em-extra-controls">
+            <label class="field-hint" for="emAnnexPrefix">Annexure Prefix:</label>
+            <select id="emAnnexPrefix" class="select-input select-sm" style="width:auto;">
+              <option value="P">ANNEXURE P-1, P-2…</option>
+              <option value="R">ANNEXURE R-1, R-2…</option>
+              <option value="A">Keep Index Labels</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="emStampPreviewBtn" title="Apply sequential annexure stamps inside Preview">Stamp Preview Annexures</button>
+            <input id="emCaseHeader" class="text-input text-sm em-case-header-input" type="text" maxlength="64" placeholder="Optional Case No. Header (e.g., CS (Comm) 124/2026)" />
           </div>
 
           <div class="em-primary-actions">
@@ -630,6 +657,26 @@
             <button id="emOpenKitBtn" class="btn btn-secondary btn-lg" type="button">${window.eMunshiLang === "hi" ? "📋 ई-फाइलिंग रेडी किट →" : "📋 e-Filing Ready Kit →"}</button>
           </div>
           <div id="emDownloadHint" class="em-dl-hint hidden" role="status" aria-live="polite"></div>
+
+          <div id="emCompliancePanel" class="em-preflight-panel hidden" aria-live="polite">
+            <div class="em-preflight-head">
+              <strong>Filing Ready Check (e-Filing 3.0)</strong>
+              <span class="ek-size-badge ok" id="emComplianceBadge">Checked</span>
+            </div>
+            <div id="emComplianceList" class="em-preflight-list"></div>
+          </div>
+
+          <details id="emQuickCopyBox" class="em-quick-copy hidden">
+            <summary>e-Filing 3.0 Quick Copy (Memo of Parties &amp; Cover Helper)</summary>
+            <div class="em-qc-grid">
+              <div class="em-qc-field"><div class="em-qc-main"><label for="emQcCaseTitle">Case Title</label><input id="emQcCaseTitle" class="text-input text-sm" type="text" readonly /></div><button type="button" class="btn btn-secondary btn-sm em-qc-copy" data-qc-target="emQcCaseTitle">Copy</button></div>
+              <div class="em-qc-field"><div class="em-qc-main"><label for="emQcPet">Petitioner / Complainant</label><input id="emQcPet" class="text-input text-sm" type="text" readonly /></div><button type="button" class="btn btn-secondary btn-sm em-qc-copy" data-qc-target="emQcPet">Copy</button></div>
+              <div class="em-qc-field"><div class="em-qc-main"><label for="emQcRes">Respondent / Opposite Party</label><input id="emQcRes" class="text-input text-sm" type="text" readonly /></div><button type="button" class="btn btn-secondary btn-sm em-qc-copy" data-qc-target="emQcRes">Copy</button></div>
+              <div class="em-qc-field"><div class="em-qc-main"><label for="emQcCourt">Court / Tribunal Name</label><input id="emQcCourt" class="text-input text-sm" type="text" readonly /></div><button type="button" class="btn btn-secondary btn-sm em-qc-copy" data-qc-target="emQcCourt">Copy</button></div>
+              <div class="em-qc-field"><div class="em-qc-main"><label for="emQcDate">Filing / Doc Date</label><input id="emQcDate" class="text-input text-sm" type="text" readonly /></div><button type="button" class="btn btn-secondary btn-sm em-qc-copy" data-qc-target="emQcDate">Copy</button></div>
+              <div class="em-qc-field"><div class="em-qc-main"><label for="emQcFile">Smart Output Filename</label><input id="emQcFile" class="text-input text-sm" type="text" readonly /></div><button type="button" class="btn btn-secondary btn-sm em-qc-copy" data-qc-target="emQcFile">Copy</button></div>
+            </div>
+          </details>
 
           <div id="emSortReport" class="em-sort-report hidden" aria-live="polite">
             <div class="em-sort-report-head">
@@ -814,10 +861,173 @@
       pill.textContent = `${formatSize(totalBytes)} / ${maxMb} MB`;
       pill.classList.toggle("over", mb > maxMb);
       if (mb > maxMb) {
-        pill.title = `Bundle exceeds ${maxMb} MB — will auto-split into Volumes on download!`;
+        pill.title = `Bundle exceeds ${maxMb} MB — enable Compress to Fit or auto-split into Volumes on download!`;
       } else {
         pill.title = `Within ${maxMb} MB court limit.`;
       }
+      const compTitle = $("emOptCompressTitle");
+      if (compTitle) compTitle.textContent = `Compress to fit court limit (${maxMb} MB)`;
+      if (lastCompliance) renderCompliancePanel(lastCompliance);
+    }
+
+    function copyTextWithFeedback(val, btn) {
+      const text = String(val || "").trim();
+      if (!text) return;
+      const done = () => {
+        const old = btn.textContent;
+        btn.textContent = "Copied ✓";
+        btn.classList.add("copied");
+        setTimeout(() => { btn.textContent = old || "Copy"; btn.classList.remove("copied"); }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => done());
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (_) {}
+        ta.remove();
+        done();
+      }
+    }
+
+    function renderQuickCopyBox(meta) {
+      const box = $("emQuickCopyBox");
+      if (!box) return;
+      if (!meta || (!meta.case_title && !meta.petitioner_name && !meta.respondent_name && !meta.court_name && !meta.output_filename)) {
+        box.classList.add("hidden");
+        return;
+      }
+      lastFilingMeta = meta;
+      if ($("emQcCaseTitle")) $("emQcCaseTitle").value = meta.case_title || "";
+      if ($("emQcPet")) $("emQcPet").value = meta.petitioner_name || "";
+      if ($("emQcRes")) $("emQcRes").value = meta.respondent_name || "";
+      if ($("emQcCourt")) $("emQcCourt").value = meta.court_name || "";
+      if ($("emQcDate")) $("emQcDate").value = meta.filing_date || "";
+      if ($("emQcFile")) $("emQcFile").value = meta.output_filename || "sorted_court_filing.pdf";
+      box.classList.remove("hidden");
+    }
+
+    function renderCompliancePanel(comp) {
+      const panelEl = $("emCompliancePanel");
+      const listEl = $("emComplianceList");
+      const badgeEl = $("emComplianceBadge");
+      if (!panelEl || !listEl) return;
+      if (!comp) {
+        panelEl.classList.add("hidden");
+        return;
+      }
+      lastCompliance = comp;
+      const maxMb = currentMaxMb();
+      const sizeMb = Number(comp.total_upload_mb || 0);
+      const rows = [];
+      let warnCount = 0;
+
+      // 1. File size vs selected court preset
+      if (sizeMb > maxMb) {
+        warnCount++;
+        rows.push(`<div class="em-pf-row warn"><span>⚠ File size ${sizeMb.toFixed(2)} MB exceeds ${maxMb} MB court limit.</span><button type="button" class="btn btn-secondary btn-xs" id="emActCompress">Compress to Fit</button></div>`);
+      } else {
+        rows.push(`<div class="em-pf-row ok"><span>✓ File size ${sizeMb.toFixed(2)} MB is within ${maxMb} MB court limit.</span></div>`);
+      }
+
+      // 2. Searchable text / OCR check
+      const scanCnt = Number(comp.scanned_pages_count || 0);
+      if (scanCnt > 0) {
+        warnCount++;
+        const ocrAvail = comp.ocr_engine_available ? "Tesseract ready" : "Server OCR unavailable — runs gracefully if enabled";
+        rows.push(`<div class="em-pf-row warn"><span>⚠ ${scanCnt} scanned page(s) lack a searchable text layer (${escHtml(ocrAvail)}).</span><button type="button" class="btn btn-secondary btn-xs" id="emActEnableOcr">Enable OCR</button></div>`);
+      } else {
+        rows.push(`<div class="em-pf-row ok"><span>✓ All non-blank pages contain searchable text.</span></div>`);
+      }
+
+      // 3. Blank pages
+      const blanks = (Array.isArray(comp.blank_pages) ? comp.blank_pages : []).filter((b) => !pendingRemoveUids.has(b.page_uid));
+      if (blanks.length > 0) {
+        warnCount++;
+        const sample = blanks.slice(0, 3).map((b) => `p.${b.source_page}`).join(", ");
+        rows.push(`<div class="em-pf-row warn"><span>⚠ ${blanks.length} blank page(s) detected (${escHtml(sample)}).</span><button type="button" class="btn btn-secondary btn-xs" id="emActRemoveBlanks">Remove Blank Pages</button></div>`);
+      } else {
+        rows.push(`<div class="em-pf-row ok"><span>✓ No blank pages queued.</span></div>`);
+      }
+
+      // 4. Suspected rotated / landscape pages
+      const rots = (Array.isArray(comp.rotated_suspect_pages) ? comp.rotated_suspect_pages : []).filter((r) => !(r.page_uid in pendingRotateMap));
+      if (rots.length > 0) {
+        warnCount++;
+        const sample = rots.slice(0, 3).map((r) => `p.${r.source_page}`).join(", ");
+        rows.push(`<div class="em-pf-row warn"><span>⚠ ${rots.length} rotated/landscape page(s) suspected (${escHtml(sample)}).</span><button type="button" class="btn btn-secondary btn-xs" id="emActAutoRotate">Auto-Rotate</button></div>`);
+      } else {
+        rows.push(`<div class="em-pf-row ok"><span>✓ Orientation looks consistent.</span></div>`);
+      }
+
+      // 5. Index & verification/signature cue
+      if (comp.has_index) {
+        rows.push(`<div class="em-pf-row ok"><span>✓ Index page detected &amp; placed on Page 1.</span></div>`);
+      } else {
+        rows.push(`<div class="em-pf-row ok"><span>✓ No uploaded Index found — Court-ready Index auto-generated on Page 1.</span></div>`);
+      }
+      if (comp.has_verification_cue) {
+        rows.push(`<div class="em-pf-row ok"><span>✓ Signature / verification / prayer cue found.</span></div>`);
+      } else {
+        warnCount++;
+        rows.push(`<div class="em-pf-row warn"><span>⚠ No clear verification / signature cue detected. Verify signing page before filing.</span></div>`);
+      }
+
+      listEl.innerHTML = rows.join("");
+      if (badgeEl) {
+        badgeEl.textContent = warnCount === 0 ? "Ready to File ✓" : `${warnCount} Check(s) to Review`;
+        badgeEl.className = `ek-size-badge ${warnCount === 0 ? "ok" : "warn"}`;
+      }
+      panelEl.classList.remove("hidden");
+
+      const actComp = listEl.querySelector("#emActCompress");
+      if (actComp) actComp.addEventListener("click", () => {
+        if ($("emOptCompress")) $("emOptCompress").checked = true;
+        exportFinalPdf();
+      });
+      const actOcr = listEl.querySelector("#emActEnableOcr");
+      if (actOcr) actOcr.addEventListener("click", () => {
+        if ($("emOptOcr")) $("emOptOcr").checked = true;
+        setStatus("Searchable OCR enabled for next download (gracefully skips if Tesseract is unavailable on server).", "info");
+      });
+      const actBlk = listEl.querySelector("#emActRemoveBlanks");
+      if (actBlk) actBlk.addEventListener("click", () => {
+        blanks.forEach((b) => pendingRemoveUids.add(b.page_uid));
+        renderCompliancePanel(lastCompliance);
+        setStatus(`Queued ${blanks.length} blank page(s) for removal on next Download.`, "ok");
+      });
+      const actRot = listEl.querySelector("#emActAutoRotate");
+      if (actRot) actRot.addEventListener("click", () => {
+        rots.forEach((r) => { pendingRotateMap[r.page_uid] = r.suggested_rotate || 90; });
+        renderCompliancePanel(lastCompliance);
+        setStatus(`Queued auto-rotation for ${rots.length} page(s) on next Download.`, "ok");
+      });
+    }
+
+    function applyBulkAnnexureStampsInPreview() {
+      if (!filesList.length) return;
+      if (!pagesList.length || pagesDirty) syncPagesFromFiles();
+      const prefix = ($("emAnnexPrefix") && $("emAnnexPrefix").value) || "P";
+      const safePrefix = prefix === "R" ? "R" : "P";
+      let seq = 0;
+      const seenFiles = new Set();
+      pagesList.forEach((p) => {
+        if (seenFiles.has(p.file.id)) return;
+        seenFiles.add(p.file.id);
+        const titleLow = `${p.bookmark || ""} ${p.file.name || ""}`.toLowerCase();
+        if (/\b(index|plaint|petition|complaint|affidavit|vakalat|memo of parties|synopsis)\b/.test(titleLow)) return;
+        seq++;
+        const lbl = `ANNEXURE ${safePrefix}-${seq}`;
+        p.annexure = lbl;
+        if (!p.file.pageAnnexures) p.file.pageAnnexures = {};
+        p.file.pageAnnexures[p.pageIndexInFile] = lbl;
+        updatePageCardVisuals(p);
+      });
+      $("emPreviewWrap").classList.remove("hidden");
+      renderPageGrid();
+      setStatus(seq ? `Stamped ${seq} annexure start page(s) as ANNEXURE ${safePrefix}-1 … ${safePrefix}-${seq} in Preview.` : "No annexure files detected (skipped Index/Pleading/Affidavit/Vakalatnama).", "ok");
     }
 
     function setStatus(msg, type) {
@@ -1691,6 +1901,12 @@
       pagesDirty = false;
       $("emPreviewWrap").classList.add("hidden");
       if ($("emSortReport")) $("emSortReport").classList.add("hidden");
+      if ($("emCompliancePanel")) $("emCompliancePanel").classList.add("hidden");
+      if ($("emQuickCopyBox")) $("emQuickCopyBox").classList.add("hidden");
+      lastCompliance = null;
+      lastFilingMeta = null;
+      pendingRemoveUids = new Set();
+      pendingRotateMap = {};
       setDownloadBtnState("idle", "");
       renderFileList();
       setStatus("");
@@ -1779,9 +1995,11 @@
       $("emPreviewWrap").scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
-    // ---------- Export Helper (supports single PDF or Volume Splitting under Court MB Limit) ----------
-    async function buildSubsetPdfBytes(subsetItems, includeIndex, startPageNumber, totalNumberedPages, includeBookmarks, skipIndexNum) {
+    // ---------- Export Helper (supports single PDF, Target-MB Compression, or Volume Splitting under Court MB Limit) ----------
+    async function buildSubsetPdfBytes(subsetItems, includeIndex, startPageNumber, totalNumberedPages, includeBookmarks, skipIndexNum, opts) {
       const { PDFDocument, StandardFonts, rgb, degrees } = window.PDFLib;
+      const comp = (opts && opts.compress) || null;
+      const caseHeader = toWinAnsiSafe((opts && opts.caseHeader) || "").slice(0, 64);
       const outPdf = await PDFDocument.create();
       const fontBold = await outPdf.embedFont(StandardFonts.TimesRomanBold);
       const fontReg = await outPdf.embedFont(StandardFonts.TimesRoman);
@@ -1793,9 +2011,10 @@
         if (item.bookmark && item.bookmark.trim()) bookmarks.push({ title: item.bookmark.trim(), pageIndex: i });
         const hasDeskew = Math.abs(item.deskewAngle || 0) >= 0.1;
         const hasRedactions = Array.isArray(item.redactions) && item.redactions.length > 0;
+        const forceReencode = Boolean(comp && !item.isDigital);
 
         let addedPage = null;
-        if (item.file.isPdf && !hasDeskew && !hasRedactions) {
+        if (item.file.isPdf && !hasDeskew && !hasRedactions && !forceReencode) {
           let src = loadedSources.get(item.file.id);
           if (!src) { src = await PDFDocument.load(item.file.bytes, { ignoreEncryption: true }); loadedSources.set(item.file.id, src); }
           const [copied] = await outPdf.copyPages(src, [item.pageIndexInFile]);
@@ -1804,9 +2023,11 @@
           addedPage = copied;
         } else if (item.file.isPdf) {
           // Preserve original page aspect/size (Legal/Letter/A4) with solid white fill
+          const targetMax = comp ? comp.maxDim : 2200;
+          const targetQual = comp ? comp.quality : 0.88;
           const pgObj = await item.file.pdfDoc.getPage(item.pageIndexInFile + 1);
           const baseVp = pgObj.getViewport({ scale: 1 });
-          const sc = Math.min(2.2, Math.max(1.2, 2000 / Math.max(1, baseVp.width, baseVp.height)));
+          const sc = Math.min(2.2, Math.max(1.0, targetMax / Math.max(1, baseVp.width, baseVp.height)));
           const vp = pgObj.getViewport({ scale: sc });
           const raw = document.createElement("canvas");
           raw.width = Math.max(1, Math.round(vp.width));
@@ -1816,8 +2037,18 @@
           rctx.fillRect(0, 0, raw.width, raw.height);
           await pgObj.render({ canvasContext: rctx, viewport: vp }).promise;
 
-          const processed = renderProcessedCanvas(raw, raw.width, raw.height, item.rotation + item.deskewAngle, item.redactions, 2200);
-          const blob = await new Promise((r) => processed.toBlob(r, "image/jpeg", 0.88));
+          const processed = renderProcessedCanvas(raw, raw.width, raw.height, item.rotation + item.deskewAngle, item.redactions, targetMax);
+          if (comp && comp.grayscale) {
+            const gctx = processed.getContext("2d");
+            const imgd = gctx.getImageData(0, 0, processed.width, processed.height);
+            const px = imgd.data;
+            for (let pi = 0; pi < px.length; pi += 4) {
+              const lum = Math.round(0.299 * px[pi] + 0.587 * px[pi + 1] + 0.114 * px[pi + 2]);
+              px[pi] = px[pi + 1] = px[pi + 2] = lum;
+            }
+            gctx.putImageData(imgd, 0, 0);
+          }
+          const blob = await new Promise((r) => processed.toBlob(r, "image/jpeg", targetQual));
           const img = await outPdf.embedJpg(new Uint8Array(await blob.arrayBuffer()));
           const swap = Math.abs((((item.rotation || 0) % 360) + 360) % 360 - 90) < 45 || Math.abs((((item.rotation || 0) % 360) + 360) % 360 - 270) < 45;
           const pgW = swap ? baseVp.height : baseVp.width;
@@ -1833,10 +2064,20 @@
           let jpgBytes = item.file.bytes;
           let applyRot = item.rotation;
           try {
-            if (hasDeskew || hasRedactions || item.rotation) {
+            if (hasDeskew || hasRedactions || item.rotation || comp) {
               const imgEl = await loadImageElement(url);
-              const processed = renderProcessedCanvas(imgEl, imgEl.naturalWidth, imgEl.naturalHeight, item.rotation + item.deskewAngle, item.redactions, 2200);
-              const blob = await new Promise((r) => processed.toBlob(r, "image/jpeg", 0.88));
+              const processed = renderProcessedCanvas(imgEl, imgEl.naturalWidth, imgEl.naturalHeight, item.rotation + item.deskewAngle, item.redactions, comp ? comp.maxDim : 2200);
+              if (comp && comp.grayscale) {
+                const gctx = processed.getContext("2d");
+                const imgd = gctx.getImageData(0, 0, processed.width, processed.height);
+                const px = imgd.data;
+                for (let pi = 0; pi < px.length; pi += 4) {
+                  const lum = Math.round(0.299 * px[pi] + 0.587 * px[pi + 1] + 0.114 * px[pi + 2]);
+                  px[pi] = px[pi + 1] = px[pi + 2] = lum;
+                }
+                gctx.putImageData(imgd, 0, 0);
+              }
+              const blob = await new Promise((r) => processed.toBlob(r, "image/jpeg", comp ? comp.quality : 0.88));
               jpgBytes = new Uint8Array(await blob.arrayBuffer());
               applyRot = 0;
             }
@@ -1849,6 +2090,12 @@
           const h = img.height * fit;
           addedPage.drawImage(img, { x: 48 + ((595.28 - 76) - w) / 2, y: 28 + ((841.89 - 56) - h) / 2, width: w, height: h });
           if (applyRot) addedPage.setRotation(degrees(applyRot));
+        }
+
+        // Optional Case No. Header at top-left
+        if (caseHeader && addedPage) {
+          const box = addedPage.getMediaBox();
+          addedPage.drawText(caseHeader, { x: box.x + 14, y: box.y + box.height - 14, size: 8, font: fontReg, color: rgb(0.25, 0.28, 0.33) });
         }
 
         // Optional Annexure Stamp at top-right
@@ -2105,6 +2352,15 @@
       }
     }
 
+    function extractFilenameFromResponse(res, fallbackName) {
+      const hdr = res.headers.get("X-Output-Filename");
+      if (hdr && hdr.trim()) return hdr.trim().replace(/[\\/:*?"<>|]/g, " ");
+      const cd = res.headers.get("Content-Disposition") || "";
+      const m = cd.match(/filename="?([^";]+)"?/i);
+      if (m && m[1]) return m[1].trim().replace(/[\\/:*?"<>|]/g, " ");
+      return fallbackName || "sorted_court_filing.pdf";
+    }
+
     async function runHomeAutoSortAndDownload() {
       if (filesList.length > 30) {
         const msg = "Auto-Sort supports up to 30 files per bundle. Uncheck Auto-Sort for plain local merge.";
@@ -2130,7 +2386,7 @@
 
       const form = new FormData();
       form.append("use_ai", "true");
-      form.append("annexure_style", "P");
+      form.append("annexure_style", ($("emAnnexPrefix") && $("emAnnexPrefix").value === "A") ? "alpha" : "P");
       filesList.forEach((f) => {
         // Non-PDF images are normalized to JPEG bytes by imageFileToInfo(); keep extension aligned for magic-byte check
         const uploadName = f.isPdf ? f.name : f.name.replace(/\.[^.]+$/, "") + ".jpg";
@@ -2162,10 +2418,19 @@
       const data = await analyzeRes.json();
       const items = Array.isArray(data.items) ? data.items : [];
       renderHomeSortReport(data, "");
+      if (data.compliance) renderCompliancePanel(data.compliance);
+      if (data.filing_meta) renderQuickCopyBox(data.filing_meta);
 
       // Step 2: Reuse job_id with zero file re-upload
       setDownloadBtnState("busy", "Sorting, removing duplicates & building court PDF…", "Building PDF…");
       setStatus("Sorting, removing duplicates & building court PDF…", "info");
+      const wantCompress = Boolean($("emOptCompress") && $("emOptCompress").checked);
+      const wantOcr = Boolean($("emOptOcr") && $("emOptOcr").checked);
+      const wantStamp = Boolean($("emOptStampAnnex") && $("emOptStampAnnex").checked);
+      const annexPrefix = ($("emAnnexPrefix") && $("emAnnexPrefix").value) || "P";
+      const caseHeader = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || "";
+      const suggestedName = (data.filing_meta && data.filing_meta.output_filename) || "sorted_court_filing.pdf";
+
       const buildRes = await fetchSorterWithTimeout(`${API_BASE}/api/legal-sort/build`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2173,11 +2438,19 @@
           job_id: data.job_id,
           court_name: data.court_name || "",
           case_title: data.case_title || "",
+          output_filename: suggestedName,
           item_order: items.map((it) => it.group_id),
           overrides: {},
           skip_duplicates: true,
           enable_pagination: true,
           replace_index: true,
+          remove_page_uids: Array.from(pendingRemoveUids),
+          rotate_pages: pendingRotateMap,
+          stamp_annexures: wantStamp,
+          annexure_prefix: annexPrefix,
+          case_header: caseHeader,
+          enable_ocr: wantOcr,
+          compress_to_mb: wantCompress ? currentMaxMb() : null,
         }),
       });
       if (!buildRes.ok) {
@@ -2190,17 +2463,21 @@
       }
 
       const totalPages = buildRes.headers.get("X-Total-Pages") || "";
+      const outFilename = extractFilenameFromResponse(buildRes, suggestedName);
+      const ocrNotice = buildRes.headers.get("X-OCR-Notice") || "";
+      const compressNote = buildRes.headers.get("X-Compress-Note") || "";
       renderHomeSortReport(data, totalPages);
       const pdfBytes = new Uint8Array(await buildRes.arrayBuffer());
-      downloadBytes(pdfBytes, "Sorted_Court_Filing.pdf");
+      downloadBytes(pdfBytes, outFilename);
 
       // Step 3: Confirmation badge + auto reset
-      setDownloadBtnState("done", "Download started ✓");
+      setDownloadBtnState("done", `Download started ✓ (${outFilename})`);
       const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
       const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
       const modeShort = data.mode === "index_first" ? "INDEX moved to Page 1" : "Auto-generated Page-1 INDEX";
+      const extras = [compressNote, ocrNotice].filter(Boolean).join(" · ");
       setStatus(
-        `Downloaded Sorted_Court_Filing.pdf (${formatSize(pdfBytes.length)}${totalPages ? ` · ${totalPages} pages` : ""} · ${modeShort} · ${dupCnt} duplicate(s) skipped · ${missCnt} missing). Temp server files permanently deleted.`,
+        `Downloaded ${outFilename} (${formatSize(pdfBytes.length)}${totalPages ? ` · ${totalPages} pages` : ""} · ${modeShort} · ${dupCnt} duplicate(s) skipped · ${missCnt} missing${extras ? ` · ${extras}` : ""}). Temp server files permanently deleted.`,
         "ok"
       );
       const rep = $("emSortReport");
@@ -2236,17 +2513,45 @@
           const idx = Math.max(0, Math.min(exportItems.length - 1, (Number(cb.pageNum) || 1) - 1));
           if (cb.title && cb.title.trim() && !exportItems[idx].bookmark) exportItems[idx].bookmark = cb.title.trim();
         });
+        if ($("emOptStampAnnex") && $("emOptStampAnnex").checked) {
+          const pfx = ($("emAnnexPrefix") && $("emAnnexPrefix").value === "R") ? "R" : "P";
+          let seq = 0;
+          const seenF = new Set();
+          exportItems.forEach((it) => {
+            if (seenF.has(it.file.id)) return;
+            seenF.add(it.file.id);
+            const tl = `${it.bookmark || ""} ${it.file.name || ""}`.toLowerCase();
+            if (/\b(index|plaint|petition|complaint|affidavit|vakalat|memo of parties|synopsis)\b/.test(tl)) return;
+            seq++;
+            it.annexure = `ANNEXURE ${pfx}-${seq}`;
+          });
+        }
 
         const maxBytes = currentMaxMb() * 1024 * 1024;
         const wantIndex = $("emOptIndex").checked;
         const skipIdxNum = $("emOptSkipIndex").checked;
         const wantBm = $("emOptBookmarks").checked;
+        const wantCompress = Boolean($("emOptCompress") && $("emOptCompress").checked);
+        const caseHeader = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || "";
+        const baseOpts = { caseHeader };
 
-        const full = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum);
+        let full = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, baseOpts);
+        let compressedNote = "";
+        if (wantCompress && full.bytes.length > maxBytes) {
+          setDownloadBtnState("busy", `Compressing heavy scans to fit ${currentMaxMb()} MB limit…`, "Compressing…");
+          const pass1 = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, { caseHeader, compress: { maxDim: 1400, quality: 0.65, grayscale: false } });
+          if (pass1.bytes.length < full.bytes.length) full = pass1;
+          if (full.bytes.length > maxBytes) {
+            const pass2 = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, { caseHeader, compress: { maxDim: 1150, quality: 0.50, grayscale: true } });
+            if (pass2.bytes.length < full.bytes.length) full = pass2;
+          }
+          compressedNote = ` · Compressed to ${formatSize(full.bytes.length)}`;
+        }
+        const ocrNotice = ($("emOptOcr") && $("emOptOcr").checked) ? " · OCR requires server Auto-Sort mode" : "";
         if (full.bytes.length <= maxBytes || exportItems.length <= 1) {
           downloadBytes(full.bytes, "court_ready_filing.pdf");
           setDownloadBtnState("done", "Download started ✓");
-          setStatus(`Downloaded court_ready_filing.pdf (${formatSize(full.bytes.length)} · ${full.pageCount} pages · ${full.bookmarkCount} bookmarks). Processed locally.`, "ok");
+          setStatus(`Downloaded court_ready_filing.pdf (${formatSize(full.bytes.length)} · ${full.pageCount} pages · ${full.bookmarkCount} bookmarks${compressedNote}${ocrNotice}). Processed locally.`, "ok");
           succeeded = true;
           return;
         }
@@ -2263,14 +2568,15 @@
             start + 1,
             exportItems.length,
             wantBm,
-            skipIdxNum
+            skipIdxNum,
+            wantCompress ? { caseHeader, compress: { maxDim: 1400, quality: 0.65, grayscale: false } } : baseOpts
           );
           downloadBytes(part.bytes, `Volume_${vol}.pdf`);
           start = end;
           vol++;
         }
         setDownloadBtnState("done", "Download started ✓");
-        setStatus(`Bundle exceeded ${currentMaxMb()} MB — split cleanly into ${vol - 1} volume PDF(s) (Volume_1.pdf … Volume_${vol - 1}.pdf).`, "ok");
+        setStatus(`Bundle exceeded ${currentMaxMb()} MB — split cleanly into ${vol - 1} volume PDF(s) (Volume_1.pdf … Volume_${vol - 1}.pdf)${ocrNotice}.`, "ok");
         succeeded = true;
       } catch (err) {
         console.error(err);
@@ -2288,6 +2594,13 @@
 
     $("emDownloadBtn").addEventListener("click", exportFinalPdf);
     $("emDownloadBtn2").addEventListener("click", exportFinalPdf);
+    if ($("emStampPreviewBtn")) $("emStampPreviewBtn").addEventListener("click", applyBulkAnnexureStampsInPreview);
+    panel.querySelectorAll(".em-qc-copy").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tgt = $(btn.dataset.qcTarget);
+        copyTextWithFeedback(tgt ? tgt.value : "", btn);
+      });
+    });
     const openKit = () => window.dispatchEvent(new CustomEvent("emunshi:openkit"));
     if ($("emOpenKitBtn")) $("emOpenKitBtn").addEventListener("click", openKit);
     if ($("emOpenKitBtn2")) $("emOpenKitBtn2").addEventListener("click", openKit);

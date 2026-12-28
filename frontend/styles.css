@@ -2022,6 +2022,127 @@ html, body {
   gap: 8px;
 }
 
+.em-extra-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+}
+
+.em-extra-controls .em-case-header-input {
+  flex: 1 1 220px;
+  min-width: 190px;
+}
+
+.em-preflight-panel {
+  margin-top: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-paper);
+  padding: 12px 14px;
+}
+
+.em-preflight-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.em-preflight-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.em-pf-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  color: var(--text-main);
+}
+
+.em-pf-row.ok {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.em-pf-row.warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.em-pf-row.err {
+  border-color: var(--err-border);
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.em-quick-copy {
+  margin-top: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-paper);
+  padding: 10px 14px;
+}
+
+.em-quick-copy > summary {
+  cursor: pointer;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--navy);
+  user-select: none;
+  list-style-position: inside;
+}
+
+.em-qc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.em-qc-field {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.em-qc-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.em-qc-main label {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-soft);
+  margin-bottom: 3px;
+}
+
+.em-qc-copy.copied {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
 .em-bm-panel {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);

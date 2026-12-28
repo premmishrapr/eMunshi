@@ -48,7 +48,7 @@ from .intern_tools import (
     generate_intern_draft_docx,
 )
 from .judgments import generate_judgment_pdf, search_judgments
-from .legal_sorter import analyze_legal_bundle, build_sorted_filing_pdf
+from .legal_sorter import analyze_legal_bundle, build_sorted_filing_pdf, sanitize_pdf_filename
 from .processor import (
     COURT_PRESETS,
     ProcessedPage,
@@ -109,6 +109,11 @@ app.add_middleware(
         "X-Oversized-Count",
         "X-Bundle-File-Count",
         "X-Total-Pages",
+        "X-Output-Filename",
+        "X-OCR-Notice",
+        "X-Compressed",
+        "X-Compress-Note",
+        "Content-Disposition",
     ],
 )
 
@@ -1343,11 +1348,19 @@ class LegalSortBuildRequest(BaseModel):
     job_id: str
     court_name: str = ""
     case_title: str = ""
+    output_filename: str = ""
     item_order: List[str] = Field(default_factory=list)
     overrides: Dict[str, LegalSortItemOverride] = Field(default_factory=dict)
     skip_duplicates: bool = True
     enable_pagination: bool = True
     replace_index: bool = True
+    remove_page_uids: List[str] = Field(default_factory=list)
+    rotate_pages: Dict[str, int] = Field(default_factory=dict)
+    stamp_annexures: bool = False
+    annexure_prefix: str = "P"
+    case_header: str = ""
+    enable_ocr: bool = False
+    compress_to_mb: Optional[float] = None
 
 
 # -------------------- Universal Legal Filing & Auto-Indexing Engine --------------------
@@ -1398,6 +1411,7 @@ async def api_legal_sort_analyze(
                 "missing_items": report.get("missing_items") or [],
                 "court_name": report.get("court_name") or "",
                 "case_title": report.get("case_title") or "",
+                "output_filename": (report.get("filing_meta") or {}).get("output_filename") or "sorted_court_filing.pdf",
             }
 
         return {"job_id": job_id, "zero_retention": True, **report}
@@ -1440,7 +1454,11 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
             gid: ov.model_dump(exclude_none=True)
             for gid, ov in req.overrides.items()
         }
-        out_path = os.path.join(temp_dir, "Sorted_Court_Filing.pdf")
+        out_filename = sanitize_pdf_filename(
+            req.output_filename or job.get("output_filename") or "sorted_court_filing.pdf",
+            fallback="sorted_court_filing.pdf",
+        )
+        out_path = os.path.join(temp_dir, out_filename)
         meta = build_sorted_filing_pdf(
             reordered,
             out_path,
@@ -1452,16 +1470,30 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
             replace_index=req.replace_index,
             overrides=ov_dict,
             mode=job.get("mode"),
+            remove_page_uids=req.remove_page_uids,
+            rotate_pages=req.rotate_pages,
+            stamp_annexures=req.stamp_annexures,
+            annexure_prefix=req.annexure_prefix,
+            case_header=req.case_header,
+            enable_ocr=req.enable_ocr,
+            compress_to_mb=req.compress_to_mb,
         )
+        safe_ascii = lambda v: "".join(ch for ch in str(v or "") if 32 <= ord(ch) <= 126)[:180]
         background_tasks.add_task(_cleanup_job, req.job_id)
         return FileResponse(
             out_path,
             media_type="application/pdf",
-            filename="Sorted_Court_Filing.pdf",
+            filename=out_filename,
             background=background_tasks,
             headers={
+                "Content-Disposition": f'attachment; filename="{safe_ascii(out_filename)}"',
+                "X-Output-Filename": safe_ascii(out_filename),
                 "X-Zero-Retention-Deleted": "true",
                 "X-Total-Pages": str(meta["total_pages"]),
+                "X-File-Size-MB": str(meta.get("file_size_mb", "")),
+                "X-Compressed": "true" if meta.get("compressed") else "false",
+                "X-Compress-Note": safe_ascii(meta.get("compress_note", "")),
+                "X-OCR-Notice": safe_ascii(meta.get("ocr_notice", "")),
             },
         )
     except HTTPException:

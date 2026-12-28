@@ -25,11 +25,12 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 import pymupdf as fitz  # PyMuPDF
 
 from .gemini_client import generate_content_with_fallback
 from .pdf_fonts import estimate_block_height, finalize_unicode_pdf, insert_rich_text
+from .processor import COURT_PRESETS, check_tesseract_status
 
 try:
     from google import genai
@@ -176,6 +177,10 @@ class ExtractedPage:
     duplicate_of: Optional[str] = None
     duplicate_reason: Optional[str] = None
     extracted_index_rows: List[Dict[str, Any]] = field(default_factory=list)
+    source_size_bytes: int = 0
+    rotation_deg: int = 0
+    is_blank: bool = False
+    has_ocr_text: bool = False
 
 
 @dataclass
@@ -491,6 +496,22 @@ def _extract_json(raw: str) -> Optional[Dict[str, Any]]:
 
 # -------------------- Step 1: Universal Page Extraction --------------------
 
+def _is_pil_blank(pil_img: Image.Image) -> bool:
+    """Conservative pure-Pillow blank page detector (inner 88% crop)."""
+    gray = pil_img.convert("L")
+    w, h = gray.size
+    if w > 40 and h > 40:
+        gray = gray.crop((int(w * 0.06), int(h * 0.06), int(w * 0.94), int(h * 0.94)))
+    stat = ImageStat.Stat(gray)
+    if stat.stddev and stat.stddev[0] < 4.5:
+        return True
+    # Check dark ink pixel fraction (< 170)
+    hist = gray.histogram()
+    total = sum(hist) or 1
+    dark = sum(hist[:170])
+    return (dark / total) < 0.002
+
+
 def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[ExtractedPage]:
     """
     Extract text, hashes, and lightweight thumbnails/dhash from mixed PDFs & images.
@@ -502,6 +523,10 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
         fname = os.path.basename(entry.get("filename") or os.path.basename(path))
         ext = os.path.splitext(fname)[1].lower()
         file_id = f"f{f_idx + 1}"
+        try:
+            fsize = int(os.path.getsize(path))
+        except OSError:
+            fsize = 0
 
         if ext == ".pdf":
             doc = fitz.open(path)
@@ -516,6 +541,9 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                     dhash_val: Optional[int] = None
                     thumb_bytes: Optional[bytes] = None
                     idx_rows: List[Dict[str, Any]] = []
+                    is_blank = False
+                    has_ocr_text = not is_scanned
+                    rot_deg = int((page.rotation or 0) % 360)
 
                     if is_scanned:
                         scale = min(1.5, max(0.35, THUMB_WIDTH_PX / max(1.0, rect.width)))
@@ -523,11 +551,14 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                         pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                         dhash_val = compute_dhash(pil_img)
                         thumb_bytes = _image_to_jpeg_bytes(pil_img)
-                        ocr_txt = _try_ocr_snippet(pil_img)
+                        is_blank = _is_pil_blank(pil_img)
+                        ocr_txt = _try_ocr_snippet(pil_img) if not is_blank else ""
                         if ocr_txt:
                             text = ocr_txt
-                    elif is_index_page(text, fname):
-                        idx_rows = parse_index_rows_from_pdf_page(page)
+                            has_ocr_text = len(text.strip()) >= SCANNED_TEXT_THRESHOLD
+                    else:
+                        if is_index_page(text, fname):
+                            idx_rows = parse_index_rows_from_pdf_page(page)
 
                     all_pages.append(
                         ExtractedPage(
@@ -545,6 +576,10 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                             dhash=dhash_val,
                             thumb_jpeg=thumb_bytes,
                             extracted_index_rows=idx_rows,
+                            source_size_bytes=fsize,
+                            rotation_deg=rot_deg,
+                            is_blank=is_blank,
+                            has_ocr_text=has_ocr_text,
                         )
                     )
             finally:
@@ -552,9 +587,11 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
         elif ext in (".jpg", ".jpeg", ".png", ".webp"):
             with Image.open(path) as im:
                 norm_im = ImageOps.exif_transpose(im).convert("RGB")
+                iw, ih = norm_im.size
                 dhash_val = compute_dhash(norm_im)
                 thumb_bytes = _image_to_jpeg_bytes(norm_im)
-                ocr_txt = _try_ocr_snippet(norm_im)
+                is_blank = _is_pil_blank(norm_im)
+                ocr_txt = _try_ocr_snippet(norm_im) if not is_blank else ""
             all_pages.append(
                 ExtractedPage(
                     page_uid=f"{file_id}_p1",
@@ -563,13 +600,17 @@ def extract_bundle_pages(file_entries: Sequence[Dict[str, str]]) -> List[Extract
                     source_name=fname,
                     source_page_index=0,
                     is_pdf=False,
-                    width_pt=A4_WIDTH_PT,
-                    height_pt=A4_HEIGHT_PT,
+                    width_pt=float(A4_HEIGHT_PT if iw > ih * 1.15 else A4_WIDTH_PT),
+                    height_pt=float(A4_WIDTH_PT if iw > ih * 1.15 else A4_HEIGHT_PT),
                     text=ocr_txt,
                     text_hash=_compute_text_hash(ocr_txt),
                     is_scanned=True,
                     dhash=dhash_val,
                     thumb_jpeg=thumb_bytes,
+                    source_size_bytes=fsize,
+                    rotation_deg=0,
+                    is_blank=is_blank,
+                    has_ocr_text=len(ocr_txt.strip()) >= SCANNED_TEXT_THRESHOLD,
                 )
             )
     return all_pages
@@ -945,6 +986,373 @@ def _extract_case_header_heuristic(groups: List[DocumentGroup]) -> Tuple[str, st
         if court_name and case_title:
             break
     return court_name[:120], case_title[:120]
+
+
+# -------------------- Smart Content-Based Filename & Filing Metadata --------------------
+
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+_DOC_TYPE_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    (r"\bleave\s+and\s+license\s+agreement\b", "Leave and License Agreement"),
+    (r"\bgeneral\s+power\s+of\s+attorney\b|\bg\.?p\.?a\.?\b", "GPA"),
+    (r"\bspecial\s+power\s+of\s+attorney\b|\bs\.?p\.?a\.?\b", "SPA"),
+    (r"\bindemnity\s+bond\b", "Indemnity Bond"),
+    (r"\bagreement\s+to\s+sell\b", "Agreement to Sell"),
+    (r"\brent\s+agreement\b|\btenancy\s+agreement\b", "Rent Agreement"),
+    (r"\blease\s+deed\b", "Lease Deed"),
+    (r"\bsale\s+deed\b", "Sale Deed"),
+    (r"\bgift\s+deed\b", "Gift Deed"),
+    (r"\blegal\s+notice\b|\bdemand\s+notice\b", "Legal Notice"),
+    (r"\banticipatory\s+bail\b|\bbail\s+application\b", "Bail Application"),
+    (r"\bletter\s+of\s+authori[sz]ation\b", "Letter of Authorization"),
+    (r"\bvakalatnama\b", "Vakalatnama"),
+    (r"\bpower\s+of\s+attorney\b", "Power of Attorney"),
+    (r"\b(?:supporting\s+)?affidavit\b", "Affidavit"),
+    (r"\blast\s+will\b|\bwill\s+and\s+testament\b", "Will"),
+)
+
+
+def sanitize_pdf_filename(name: str, fallback: str = "sorted_court_filing.pdf") -> str:
+    """Sanitize a suggested PDF filename: strip invalid chars, replace v/s with vs, cap at 80 chars, ensure .pdf."""
+    base = str(name or "").strip()
+    base = re.sub(r"\.pdf$", "", base, flags=re.I)
+    base = re.sub(r"\bv\s*/\s*s\.?\b", "vs", base, flags=re.I)
+    base = re.sub(r"\bversus\b", "vs", base, flags=re.I)
+    base = base.replace("..", " ")
+    base = _INVALID_FILENAME_CHARS_RE.sub(" ", base)
+    base = " ".join(base.split()).strip(" .,-_")
+    if len(base) < 3:
+        return fallback
+    max_stem = 76  # + ".pdf" = 80 chars max
+    if len(base) > max_stem:
+        cut = base[:max_stem].rsplit(" ", 1)[0].strip(" .,-_")
+        base = cut if len(cut) >= 12 else base[:max_stem].strip(" .,-_")
+    return f"{base}.pdf"
+
+
+def _clean_party_name(raw: str, max_len: int = 34) -> str:
+    """Strip legal boilerplate (Through Counsel, S/o, D/o, W/o, R/o, addresses, role tags) from a party name."""
+    s = " ".join(str(raw or "").split()).strip()
+    if not s:
+        return ""
+    # Remove leading role labels / list markers
+    s = re.sub(
+        r"^(?:\d+[\.\)]\s*|\([a-z0-9]+\)\s*)?"
+        r"(?:petitioners?|plaintiffs?|complainants?|appellants?|applicants?|"
+        r"respondents?|defendants?|accused|non[\-\s]?applicants?|opposite\s+part(?:y|ies)|"
+        r"deponent|executant|between|through)\s*[:\-]?\s*",
+        "",
+        s,
+        flags=re.I,
+    )
+    # Cut boilerplate tails starting at kinship/address/representation markers
+    s = re.split(
+        r"(?:,|\s)(?:\bthrough\b|\bs\s*/\s*o\b|\bd\s*/\s*o\b|\bw\s*/\s*o\b|\bc\s*/\s*o\b|\br\s*/\s*o\b|"
+        r"\baged\b|\bresiding\s+at\b|\baddress\s*:|\bson\s+of\b|\bdaughter\s+of\b|\bwife\s+of\b|"
+        r"\.\.\.+|\(\s*(?:petitioner|plaintiff|complainant|appellant|applicant|respondent|defendant|accused|op)\s*\))",
+        s,
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    # Remove trailing role words left behind
+    s = re.sub(
+        r"\s+(?:petitioners?|plaintiffs?|complainants?|appellants?|applicants?|"
+        r"respondents?|defendants?|accused|non[\-\s]?applicants?|opposite\s+part(?:y|ies))\s*$",
+        "",
+        s,
+        flags=re.I,
+    )
+    # Strip honorifics cleanly while keeping M/s readable as Ms
+    s = re.sub(r"\bm\s*/\s*s\.?\s*", "", s, flags=re.I)
+    s = re.sub(r"^(?:shri|smt\.?|mr\.?|mrs\.?|ms\.?|dr\.?|kumari|miss)\s+", "", s, flags=re.I)
+    s = re.sub(r"\bv\s*/\s*s\.?\b", "vs", s, flags=re.I)
+    s = _INVALID_FILENAME_CHARS_RE.sub(" ", s)
+    s = " ".join(s.split()).strip(" .,-_&;:")
+    if len(s) < 2 or s.lower() in {"the", "and", "hon'ble", "court", "commission", "member", "chairman", "state of"}:
+        return ""
+    if len(s) > max_len:
+        cut = s[:max_len].rsplit(" ", 1)[0].strip(" .,-_")
+        s = cut if len(cut) >= 6 else s[:max_len].strip(" .,-_")
+    return s
+
+
+def _extract_two_parties(text: str, case_title: str = "") -> Tuple[str, str]:
+    """Extract (first_party, second_party) from case title or first 1-3 body pages."""
+    sources = []
+    if case_title:
+        sources.append(case_title)
+    sources.append(text[:3500])
+
+    # A. Inline "Party A v. / vs. / v/s / versus Party B"
+    inline_re = re.compile(
+        r"([A-Z][A-Za-z0-9.\s&'()\-]{2,65}?)\s+(?:versus|v\s*/\s*s\.?|vs\.?|v\.)\s+([A-Z][A-Za-z0-9.\s&'()\-]{2,65})",
+        re.M,
+    )
+    for src in sources:
+        for m in inline_re.finditer(src):
+            left = _clean_party_name(m.group(1).splitlines()[-1])
+            right = _clean_party_name(m.group(2).splitlines()[0])
+            if left and right and left.lower() != right.lower():
+                return left, right
+
+    # B. Vertical "Versus / Vs." block in Indian pleadings
+    lines = [" ".join(ln.split()).strip() for ln in (text[:3500] or "").splitlines() if ln.strip()]
+    for i, ln in enumerate(lines):
+        if re.fullmatch(r"(?:versus|vs\.?|v\s*/\s*s\.?|v\.)", ln, flags=re.I) and i > 0 and i + 1 < len(lines):
+            # Look slightly upward / downward skipping pure role/dots lines
+            up = ""
+            for j in range(i - 1, max(-1, i - 4), -1):
+                cand = _clean_party_name(lines[j])
+                if cand and not re.search(r"^(?:in the|before the|suit|petition|writ|case|no\.)", cand, re.I):
+                    up = cand
+                    break
+            dn = ""
+            for j in range(i + 1, min(len(lines), i + 4)):
+                cand = _clean_party_name(lines[j])
+                if cand:
+                    dn = cand
+                    break
+            if up and dn and up.lower() != dn.lower():
+                return up, dn
+
+    # C. Explicit role-label pairs (Petitioner/Plaintiff/Complainant/Appellant/Applicant vs Respondent/Defendant/Accused)
+    p1_m = re.search(
+        r"(?:^|\n)\s*(?:petitioner|plaintiff|complainant|appellant|applicant)\s*(?:name)?\s*[:\-]\s*([^\n]{2,90})",
+        text[:3500],
+        re.I,
+    )
+    p2_m = re.search(
+        r"(?:^|\n)\s*(?:respondent|defendant|accused|non[\-\s]?applicant|opposite\s+party)\s*(?:name)?\s*[:\-]\s*([^\n]{2,90})",
+        text[:3500],
+        re.I,
+    )
+    if p1_m and p2_m:
+        p1 = _clean_party_name(p1_m.group(1))
+        p2 = _clean_party_name(p2_m.group(1))
+        if p1 and p2:
+            return p1, p2
+
+    # Also capture "Complainant: X" or "I, X, S/o..." paired with an addressed authority/department in PGC/commission complaints
+    if not p1_m:
+        p1_alt = re.search(
+            r"\bI,\s*([A-Z][A-Za-z.\s]{2,45}?)(?:,|\s+(?:S/o|D/o|W/o|R/o|aged|son of|daughter of|wife of))",
+            text[:2500],
+            re.I,
+        )
+        p1 = _clean_party_name(p1_alt.group(1)) if p1_alt else ""
+    else:
+        p1 = _clean_party_name(p1_m.group(1))
+    if p1 and p2_m:
+        p2 = _clean_party_name(p2_m.group(1))
+        if p2:
+            return p1, p2
+
+    return p1 if p1_m else "", _clean_party_name(p2_m.group(1)) if p2_m else ""
+
+
+def _extract_single_party_doc(text: str, doc_role: str = "") -> Tuple[str, str]:
+    """Detect (person_name, doc_type) for single-party legal instruments/deeds/affidavits."""
+    head = (text or "")[:2500]
+    doc_type = ""
+    for pat, label in _DOC_TYPE_PATTERNS:
+        if re.search(pat, head[:900], re.I):
+            doc_type = label
+            break
+    if not doc_type and doc_role == "AUTHORIZATION":
+        doc_type = "Vakalatnama"
+    elif not doc_type and doc_role == "VERIFICATION_OR_AFFIDAVIT":
+        doc_type = "Affidavit"
+
+    person = ""
+    for pat in (
+        r"\bI,\s*([A-Z][A-Za-z.\s]{2,45}?)(?:,|\s+(?:S/o|D/o|W/o|C/o|R/o|aged|son of|daughter of|wife of|residing|do hereby))",
+        r"(?:deponent|executed\s+by|executant|name\s+of\s+applicant|applicant\s+name|from|authorized\s+signatory)\s*[:\-]\s*([^\n,;]{2,45})",
+    ):
+        m = re.search(pat, head, re.I)
+        if m:
+            cand = _clean_party_name(m.group(1), max_len=36)
+            if cand:
+                person = cand
+                break
+    return person, doc_type
+
+
+def _ai_suggest_filename(snippet: str) -> str:
+    """Priority 3 fallback: lightweight shared Gemini JSON call on first 2,000 chars."""
+    client = _get_gemini_client()
+    if client is None or len((snippet or "").strip()) < 25:
+        return ""
+    prompt = (
+        "Suggest a concise Indian legal PDF filename (max 70 chars, no invalid filename chars, "
+        "use 'vs' not 'v/s'). For a two-party case output 'FirstParty vs SecondParty.pdf'. "
+        "For a single-party document output 'PersonName DocType.pdf'. "
+        'Return STRICT JSON ONLY: {"filename": "..."}\n\n'
+        f"TEXT:\n{snippet[:2000]}"
+    )
+    try:
+        response, used_model = generate_content_with_fallback(
+            client,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.05, response_mime_type="application/json"),
+        )
+        parsed = _extract_json(response.text or "")
+        fname = str(parsed.get("filename") or "").strip()
+        if fname:
+            logger.info(json.dumps({"event": "legal_sorter_filename_ai_ok", "model": used_model}))
+            return sanitize_pdf_filename(fname, fallback="")
+    except Exception as exc:
+        logger.warning(json.dumps({"event": "legal_sorter_filename_ai_fallback", "error": exc.__class__.__name__}))
+    return ""
+
+
+def extract_filing_metadata(
+    ordered_groups: List[DocumentGroup],
+    *,
+    court_name: str = "",
+    case_title: str = "",
+    use_ai_fallback: bool = True,
+) -> Dict[str, str]:
+    """Extract Case Title, Petitioner, Respondent, Court Name, Date, DocType & smart PDF filename."""
+    body_groups = [g for g in ordered_groups if g.role != "INDEX"]
+    if not body_groups:
+        body_groups = list(ordered_groups)
+
+    # Scan first 1-3 body pages (after Index)
+    first_pages: List[str] = []
+    first_role = body_groups[0].role if body_groups else ""
+    for g in body_groups:
+        for pg in g.pages:
+            if pg.text and pg.text.strip():
+                first_pages.append(pg.text[:2000])
+            if len(first_pages) >= 3:
+                break
+        if len(first_pages) >= 3:
+            break
+    combined = "\n\n".join(first_pages)
+
+    _, filing_date = _extract_first_date(combined)
+    pet, res = _extract_two_parties(combined, case_title=case_title)
+    person, doc_type = _extract_single_party_doc(combined, doc_role=first_role)
+
+    output_filename = ""
+    filename_source = "default"
+    if pet and res:
+        output_filename = sanitize_pdf_filename(f"{pet} vs {res}.pdf")
+        filename_source = "two_party"
+        if not case_title:
+            case_title = f"{pet} vs {res}"
+    elif person and doc_type:
+        output_filename = sanitize_pdf_filename(f"{person} {doc_type}.pdf")
+        filename_source = "single_party"
+        if not pet:
+            pet = person
+        if not case_title:
+            case_title = f"{person} — {doc_type}"
+    else:
+        if use_ai_fallback and combined.strip():
+            ai_fn = _ai_suggest_filename(combined)
+            if ai_fn:
+                output_filename = ai_fn
+                filename_source = "ai"
+        if not output_filename:
+            output_filename = "sorted_court_filing.pdf"
+            filename_source = "default"
+        if not pet and person:
+            pet = person
+
+    return {
+        "court_name": court_name[:120],
+        "case_title": case_title[:120],
+        "petitioner_name": pet[:80],
+        "respondent_name": res[:80],
+        "filing_date": filing_date,
+        "doc_type": doc_type,
+        "output_filename": output_filename,
+        "filename_source": filename_source,
+    }
+
+
+def compute_compliance_report(
+    pages: List[ExtractedPage],
+    ordered_groups: List[DocumentGroup],
+) -> Dict[str, Any]:
+    """e-Filing 3.0 Pre-Flight Compliance Checker (size, OCR gap, blanks, rotation, Index, verification)."""
+    seen_files: Dict[str, int] = {}
+    for p in pages:
+        if p.file_id not in seen_files:
+            seen_files[p.file_id] = int(p.source_size_bytes or 0)
+    total_bytes = sum(seen_files.values())
+    total_mb = round(total_bytes / (1024 * 1024), 2)
+
+    portrait_cnt = sum(1 for p in pages if p.height_pt >= p.width_pt * 0.95)
+    majority_portrait = portrait_cnt >= max(1, len(pages) // 2)
+
+    scanned_no_ocr: List[Dict[str, Any]] = []
+    blank_pages: List[Dict[str, Any]] = []
+    rotated_suspect: List[Dict[str, Any]] = []
+    all_text_parts: List[str] = []
+
+    for p in pages:
+        if p.is_duplicate:
+            continue
+        if p.text:
+            all_text_parts.append(p.text[:1200])
+        if p.is_blank:
+            blank_pages.append({
+                "page_uid": p.page_uid,
+                "source_name": p.source_name,
+                "source_page": p.source_page_index + 1,
+            })
+        elif p.is_scanned and not p.has_ocr_text:
+            scanned_no_ocr.append({
+                "page_uid": p.page_uid,
+                "source_name": p.source_name,
+                "source_page": p.source_page_index + 1,
+            })
+
+        if p.rotation_deg in (90, 180, 270):
+            rotated_suspect.append({
+                "page_uid": p.page_uid,
+                "source_name": p.source_name,
+                "source_page": p.source_page_index + 1,
+                "reason": f"Page carries {p.rotation_deg}° rotation metadata",
+                "suggested_rotate": (360 - p.rotation_deg) % 360,
+            })
+        elif majority_portrait and p.width_pt > p.height_pt * 1.15:
+            rotated_suspect.append({
+                "page_uid": p.page_uid,
+                "source_name": p.source_name,
+                "source_page": p.source_page_index + 1,
+                "reason": "Landscape page inside mostly portrait bundle",
+                "suggested_rotate": 90,
+            })
+
+    joined_l = "\n".join(all_text_parts).lower()
+    has_index = any(g.role == "INDEX" for g in ordered_groups)
+    has_verification_cue = any(
+        cue in joined_l
+        for cue in (
+            "verification", "verified at", "solemnly affirm", "deponent",
+            "sd/-", "signature", "signed by", "advocate for", "yours faithfully",
+            "prayer", "relief sought", "place:", "date:",
+        )
+    )
+    ocr_st = check_tesseract_status()
+    preset_limits = {k: float(v["max_mb"]) for k, v in COURT_PRESETS.items()}
+
+    return {
+        "total_upload_bytes": total_bytes,
+        "total_upload_mb": total_mb,
+        "preset_limits": preset_limits,
+        "total_pages": len([p for p in pages if not p.is_duplicate]),
+        "scanned_pages_count": len(scanned_no_ocr),
+        "scanned_pages_without_ocr": scanned_no_ocr[:25],
+        "blank_pages": blank_pages[:25],
+        "rotated_suspect_pages": rotated_suspect[:25],
+        "has_index": has_index,
+        "has_verification_cue": has_verification_cue,
+        "ocr_engine_available": bool(ocr_st.get("available")),
+        "ocr_engine_message": str(ocr_st.get("message") or ""),
+    }
 
 
 # -------------------- Step 4: Index Parser & Sorting Modes --------------------
@@ -1405,6 +1813,16 @@ def analyze_legal_bundle(
         annexure_style=annexure_style,
     )
 
+    filing_meta = extract_filing_metadata(
+        ordered_groups,
+        court_name=court_name,
+        case_title=case_title,
+        use_ai_fallback=use_ai,
+    )
+    court_name = filing_meta["court_name"] or court_name
+    case_title = filing_meta["case_title"] or case_title
+    compliance = compute_compliance_report(pages, ordered_groups)
+
     all_warnings = dup_warnings + sort_warnings
     duplicate_pages = [
         {
@@ -1461,6 +1879,8 @@ def analyze_legal_bundle(
         "ai_used": ai_used,
         "court_name": court_name,
         "case_title": case_title,
+        "filing_meta": filing_meta,
+        "compliance": compliance,
         "items": items_out,
         "missing_items": missing_items,
         "duplicates": duplicate_pages,
@@ -1689,6 +2109,168 @@ def _stamp_page_number(page: fitz.Page, current: int, total: int) -> None:
     )
 
 
+def _stamp_case_header(page: fitz.Page, case_header: str) -> None:
+    """Render optional minimal top-left case number header opposite the page number (no filled box)."""
+    clean = " ".join(str(case_header or "").split()).strip()[:64]
+    if not clean:
+        return
+    page.insert_text(
+        fitz.Point(14.0, 13.5),
+        clean,
+        fontsize=8.0,
+        fontname="helv",
+        color=(0.25, 0.28, 0.33),
+    )
+
+
+def _stamp_annexure_badge(page: fitz.Page, label: str) -> None:
+    """Stamp ANNEXURE P-1 / R-1 cleanly at top-right BELOW the transparent page number strip."""
+    clean = " ".join(str(label or "").upper().split()).strip()[:28]
+    if not clean:
+        return
+    if not clean.startswith("ANNEXURE"):
+        clean = f"ANNEXURE {clean}"
+    fs = 8.5
+    fontname = "hebo"
+    tw = fitz.get_text_length(clean, fontname=fontname, fontsize=fs)
+    pad_x, box_h = 6.0, 15.0
+    x1 = page.rect.width - 14.0
+    x0 = max(14.0, x1 - tw - pad_x * 2)
+    y0 = 20.0  # Strictly below y=13.5 page number baseline
+    rect = fitz.Rect(x0, y0, x1, y0 + box_h)
+    page.draw_rect(rect, color=(0.12, 0.16, 0.24), fill=(1, 1, 1), width=0.75)
+    page.insert_text(fitz.Point(x0 + pad_x, y0 + 10.6), clean, fontsize=fs, fontname=fontname, color=(0.12, 0.16, 0.24))
+
+
+def _apply_ocr_text_layer_if_available(
+    out_doc: fitz.Document,
+    scanned_page_indices: List[int],
+) -> str:
+    """
+    Add invisible searchable text layer to scanned pages using Tesseract (if installed).
+    Never crashes when Tesseract binary is missing (e.g. Render free tier).
+    Returns human-readable status notice.
+    """
+    if not scanned_page_indices:
+        return ""
+    st = check_tesseract_status()
+    if not st.get("available"):
+        return f"OCR skipped: Tesseract is not installed on this server ({st.get('message', 'unavailable')})."
+    langs = st.get("langs") or []
+    lang = "eng+hin" if ("eng" in langs and "hin" in langs) else ("eng" if "eng" in langs else (langs[0] if langs else "eng"))
+    ocr_done = 0
+    for p_idx in scanned_page_indices:
+        if not (0 <= p_idx < len(out_doc)):
+            continue
+        try:
+            pg = out_doc[p_idx]
+            pix = pg.get_pixmap(dpi=180, alpha=False)
+            pil_im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            ocr_pdf_bytes = pytesseract.image_to_pdf_or_hocr(pil_im, extension="pdf", lang=lang)
+            ocr_doc = fitz.open("pdf", ocr_pdf_bytes)
+            try:
+                if len(ocr_doc) > 0:
+                    # Insert invisible text layer on top without altering visual scan
+                    txt = ocr_doc[0].get_text("words")
+                    sx = pg.rect.width / max(1.0, ocr_doc[0].rect.width)
+                    sy = pg.rect.height / max(1.0, ocr_doc[0].rect.height)
+                    for x0, y0, x1, y1, word, *_ in txt:
+                        fs = max(4.0, (y1 - y0) * sy * 0.85)
+                        pg.insert_text(
+                            fitz.Point(x0 * sx, y1 * sy),
+                            word,
+                            fontsize=fs,
+                            render_mode=3,  # Invisible searchable text
+                        )
+                    ocr_done += 1
+            finally:
+                ocr_doc.close()
+        except Exception as exc:
+            logger.warning(json.dumps({"event": "legal_sorter_ocr_page_skip", "error": exc.__class__.__name__}))
+    return f"Searchable OCR applied to {ocr_done}/{len(scanned_page_indices)} scanned page(s) ({lang})."
+
+
+def compress_pdf_to_target(pdf_path: str, target_mb: float) -> Tuple[bool, float, str]:
+    """
+    Target-size PDF compressor preserving vector text 100% intact.
+    Progressively re-encodes heavy embedded raster images via PyMuPDF + Pillow until <= target_mb.
+    """
+    if not target_mb or target_mb <= 0 or not os.path.exists(pdf_path):
+        return False, 0.0, ""
+    orig_bytes = os.path.getsize(pdf_path)
+    orig_mb = orig_bytes / (1024 * 1024)
+    if orig_mb <= target_mb * 0.98:
+        return False, round(orig_mb, 2), f"Already within {target_mb:g} MB limit ({orig_mb:.2f} MB)."
+
+    passes = [
+        (1400, 68, False),  # ~150 DPI balanced RGB JPEG
+        (1150, 54, True),   # ~130 DPI grayscale JPEG
+        (950, 42, True),    # ~110 DPI compact grayscale JPEG
+    ]
+    best_path = pdf_path
+    best_bytes = orig_bytes
+    temp_candidates: List[str] = []
+
+    try:
+        for max_dim, quality, grayscale in passes:
+            cand_path = f"{pdf_path}.c_{max_dim}_{quality}.tmp"
+            temp_candidates.append(cand_path)
+            doc = fitz.open(pdf_path)
+            try:
+                seen_xrefs: set[int] = set()
+                for page in doc:
+                    for img_info in page.get_images(full=True):
+                        xref = img_info[0]
+                        if xref in seen_xrefs:
+                            continue
+                        seen_xrefs.add(xref)
+                        try:
+                            extracted = doc.extract_image(xref)
+                            raw_bytes = extracted.get("image") or b""
+                            if len(raw_bytes) < 40 * 1024:
+                                continue
+                            with Image.open(io.BytesIO(raw_bytes)) as im:
+                                im = im.convert("L") if grayscale else im.convert("RGB")
+                                w, h = im.size
+                                if max(w, h) > max_dim:
+                                    ratio = max_dim / float(max(w, h))
+                                    im = im.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.Resampling.LANCZOS)
+                                buf = io.BytesIO()
+                                im.save(buf, format="JPEG", quality=quality, optimize=True)
+                                new_bytes = buf.getvalue()
+                            if len(new_bytes) < len(raw_bytes) * 0.92:
+                                page.replace_image(xref, stream=new_bytes)
+                        except Exception:
+                            continue
+                doc.save(cand_path, garbage=4, deflate=True, clean=True)
+            finally:
+                doc.close()
+
+            if os.path.exists(cand_path):
+                sz = os.path.getsize(cand_path)
+                if sz < best_bytes:
+                    best_bytes = sz
+                    best_path = cand_path
+                if (best_bytes / (1024 * 1024)) <= target_mb:
+                    break
+
+        if best_path != pdf_path and best_bytes < orig_bytes:
+            os.replace(best_path, pdf_path)
+            final_mb = round(best_bytes / (1024 * 1024), 2)
+            note = f"Compressed from {orig_mb:.2f} MB to {final_mb:.2f} MB."
+            if final_mb > target_mb:
+                note += f" Still above {target_mb:g} MB court limit — consider splitting into volumes."
+            return True, final_mb, note
+        return False, round(orig_mb, 2), f"Could not reduce further ({orig_mb:.2f} MB)."
+    finally:
+        for tp in temp_candidates:
+            if tp != pdf_path and os.path.exists(tp):
+                try:
+                    os.remove(tp)
+                except OSError:
+                    pass
+
+
 def _insert_source_page_lossless(out_doc: fitz.Document, src_cache: Dict[str, fitz.Document], pg: ExtractedPage) -> None:
     if pg.is_pdf:
         src = src_cache.get(pg.source_path)
@@ -1719,20 +2301,36 @@ def build_sorted_filing_pdf(
     replace_index: bool = True,
     overrides: Optional[Dict[str, Dict[str, str]]] = None,
     mode: Optional[str] = None,
+    remove_page_uids: Optional[Sequence[str]] = None,
+    rotate_pages: Optional[Dict[str, int]] = None,
+    stamp_annexures: bool = False,
+    annexure_prefix: str = "P",
+    case_header: str = "",
+    enable_ocr: bool = False,
+    compress_to_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Assemble the final sorted, paginated, bookmarked Indian Court PDF with:
       - Clickable internal fitz.LINK_GOTO links inside the INDEX (both Mode A & Mode B)
       - Strict Index-Only Bookmarking in Mode A (exact row sequence, preserved numbering
-        style or unnumbered as written, zero extra bookmarks, 1:1 target sync with links).
+        style or unnumbered as written, zero extra bookmarks, 1:1 target sync with links)
+      - Optional bulk annexure stamping, custom case number header, OCR text layer, and target-MB compression.
     """
     overrides = overrides or {}
+    removed_set = set(remove_page_uids or [])
+    rotate_map = {str(k): int(v) for k, v in (rotate_pages or {}).items()}
+    prefix_clean = "R" if (annexure_prefix or "").strip().upper().startswith("R") else (
+        "A" if (annexure_prefix or "").strip().upper() == "A" else "P"
+    )
     effective_groups: List[DocumentGroup] = []
     for g in ordered_groups:
         ov = overrides.get(g.group_id) or {}
         title = str(ov.get("title") or g.title).strip()[:110]
         annex = str(ov.get("annexure_label") if "annexure_label" in ov else g.annexure_label).strip()[:30]
-        kept = [p for p in g.pages if (not skip_duplicates or not p.is_duplicate)]
+        kept = [
+            p for p in g.pages
+            if (not skip_duplicates or not p.is_duplicate) and (p.page_uid not in removed_set)
+        ]
         if not kept:
             continue
         clone = DocumentGroup(
@@ -1865,11 +2463,28 @@ def build_sorted_filing_pdf(
         })
 
         # 2. Place body groups cleanly & record exact starting page numbers
+        scanned_body_indices: List[int] = []
+        annex_stamp_targets: List[Tuple[int, str]] = []
+        annex_seq = 0
         for g in body_groups:
             start_page_1based = len(out_doc) + 1
             for pg in g.pages:
+                p_idx_out = len(out_doc)
                 _insert_source_page_lossless(out_doc, src_cache, pg)
+                extra_rot = rotate_map.get(pg.page_uid, 0) % 360
+                if extra_rot in (90, 180, 270):
+                    out_doc[p_idx_out].set_rotation((out_doc[p_idx_out].rotation + extra_rot) % 360)
+                if pg.is_scanned and not pg.has_ocr_text:
+                    scanned_body_indices.append(p_idx_out)
             end_page_1based = len(out_doc)
+
+            if stamp_annexures and (g.role == "ANNEXURE" or g.annexure_label):
+                annex_seq += 1
+                stamp_lbl = g.annexure_label.strip() if g.annexure_label else f"ANNEXURE {prefix_clean}-{annex_seq}"
+                if prefix_clean in ("P", "R") and stamp_annexures:
+                    # Sequential stamp override when user explicitly chooses Stamp All Annexures with P/R prefix
+                    stamp_lbl = f"ANNEXURE {prefix_clean}-{annex_seq}"
+                annex_stamp_targets.append((start_page_1based - 1, stamp_lbl))
 
             if g.matched_index_row is not None:
                 matched_targets.append((g, start_page_1based))
@@ -1928,23 +2543,46 @@ def build_sorted_filing_pdf(
         if enable_pagination and body_total > 0:
             for p_idx in range(index_page_count, total_pages):
                 _stamp_page_number(out_doc[p_idx], p_idx - index_page_count + 1, body_total)
+        if case_header and body_total > 0:
+            for p_idx in range(index_page_count, total_pages):
+                _stamp_case_header(out_doc[p_idx], case_header)
+        if annex_stamp_targets:
+            for p_idx0, lbl in annex_stamp_targets:
+                if 0 <= p_idx0 < total_pages:
+                    _stamp_annexure_badge(out_doc[p_idx0], lbl)
+
+        ocr_notice = ""
+        if enable_ocr:
+            ocr_notice = _apply_ocr_text_layer_if_available(out_doc, scanned_body_indices)
 
         # 5. Exact PDF Outline Bookmarks (TOC)
         if toc:
             out_doc.set_toc(toc)
 
         finalize_unicode_pdf(out_doc, out_path)
-        return {
-            "total_pages": total_pages,
-            "items": final_items,
-            "toc": toc,
-            "index_pages": index_page_count,
-            "index_links_count": links_added,
-            "mode": effective_mode,
-        }
     finally:
         out_doc.close()
         if index_doc is not None:
             index_doc.close()
         for src in src_cache.values():
             src.close()
+
+    compressed = False
+    compress_note = ""
+    final_mb = round(os.path.getsize(out_path) / (1024 * 1024), 2) if os.path.exists(out_path) else 0.0
+    if compress_to_mb and compress_to_mb > 0:
+        compressed, final_mb, compress_note = compress_pdf_to_target(out_path, float(compress_to_mb))
+
+    return {
+        "total_pages": total_pages,
+        "items": final_items,
+        "toc": toc,
+        "index_pages": index_page_count,
+        "index_links_count": links_added,
+        "mode": effective_mode,
+        "ocr_notice": ocr_notice,
+        "compressed": compressed,
+        "compress_note": compress_note,
+        "file_size_mb": final_mb,
+        "stamped_annexures_count": len(annex_stamp_targets),
+    }
