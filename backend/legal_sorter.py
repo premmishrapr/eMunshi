@@ -67,10 +67,25 @@ LEGAL_ROLES: Tuple[str, ...] = (
     "MAIN_PLEADING",
     "VERIFICATION_OR_AFFIDAVIT",
     "AUTHORIZATION",
+    "PROCESS_FEE",
     "ANNEXURE",
     "PROOF_OF_SERVICE",
     "MISC_UNCLASSIFIED",
 )
+
+# Core Court Pleadings: NEVER classified or stamped as Annexures!
+CORE_PLEADING_ROLES: frozenset[str] = frozenset({
+    "INDEX",
+    "COURT_FEE_STAMP",
+    "FILING_MEMO",
+    "URGENCY_APPLICATION",
+    "LIST_OF_DATES_SYNOPSIS",
+    "MEMO_OF_PARTIES",
+    "MAIN_PLEADING",
+    "VERIFICATION_OR_AFFIDAVIT",
+    "AUTHORIZATION",
+    "PROCESS_FEE",
+})
 
 ROLE_HIERARCHY_RANK: Dict[str, int] = {
     "INDEX": 0,
@@ -82,9 +97,10 @@ ROLE_HIERARCHY_RANK: Dict[str, int] = {
     "MAIN_PLEADING": 6,
     "VERIFICATION_OR_AFFIDAVIT": 7,
     "AUTHORIZATION": 8,
-    "ANNEXURE": 9,
-    "PROOF_OF_SERVICE": 10,
-    "MISC_UNCLASSIFIED": 11,
+    "PROCESS_FEE": 9,
+    "ANNEXURE": 10,
+    "PROOF_OF_SERVICE": 11,
+    "MISC_UNCLASSIFIED": 12,
 }
 
 ROLE_DISPLAY_LABELS: Dict[str, str] = {
@@ -97,6 +113,7 @@ ROLE_DISPLAY_LABELS: Dict[str, str] = {
     "MAIN_PLEADING": "Main Pleading / Petition",
     "VERIFICATION_OR_AFFIDAVIT": "Supporting Affidavit",
     "AUTHORIZATION": "Vakalatnama / Authorization",
+    "PROCESS_FEE": "Process Fee",
     "ANNEXURE": "Annexure",
     "PROOF_OF_SERVICE": "Proof of Service",
     "MISC_UNCLASSIFIED": "Additional Document",
@@ -634,80 +651,115 @@ def classify_text_role(text: str, filename: str = "") -> Tuple[str, float]:
     zone_l = head_l if is_short else title_l
     combined_zone = f"{fname_l}\n{zone_l}"
 
-    # 1. INDEX (always check robustly)
+    # 1. CORE COURT PLEADINGS (NEVER classified or stamped as Annexures!)
+    # 1a. INDEX
     if is_index_page(raw, filename):
         return "INDEX", 0.96
 
-    # 2. COURT FEE / STAMP (heading zone or filename)
-    if any(k in combined_zone for k in ("e-court fee", "court fee receipt", "shcil", "stamp duty", "judicial stamp", "non-judicial stamp", "court_fee", "courtfee")):
+    # 1b. COURT FEE / STAMP
+    if any(k in combined_zone for k in ("e-court fee", "court fee receipt", "court fee", "shcil", "stamp duty", "judicial stamp", "non-judicial stamp", "court_fee", "courtfee")):
         return "COURT_FEE_STAMP", 0.90
 
-    # 3. FILING MEMO / CHECKLIST
+    # 1c. FILING MEMO / CHECKLIST
     if any(k in combined_zone for k in ("filing memo", "memo of filing", "registry proforma", "scrutiny sheet", "e-filing acknowledgment")):
         return "FILING_MEMO", 0.88
 
-    # 4. URGENCY APPLICATION
+    # 1d. URGENCY APPLICATION
     if any(k in combined_zone for k in ("urgent application", "urgency application", "urgent hearing", "mentioning memo")):
         return "URGENCY_APPLICATION", 0.90
 
-    # 5. LIST OF DATES / SYNOPSIS
+    # 1e. LIST OF DATES / SYNOPSIS
     if any(k in combined_zone for k in ("list of dates", "dates and events", "synopsis and list of dates", "synopsis")):
         return "LIST_OF_DATES_SYNOPSIS", 0.90
 
-    # 6. MEMO OF PARTIES
+    # 1f. MEMO OF PARTIES
     if any(k in combined_zone for k in ("memo of parties", "memorandum of parties", "array of parties")):
         return "MEMO_OF_PARTIES", 0.92
 
-    # 7. AUTHORIZATION (heading/standalone title only — never mid-pleading body mentions!)
+    # 1g. PROCESS FEE
+    if any(k in combined_zone for k in ("process fee", "process_fee", "pf form", "talbana")):
+        return "PROCESS_FEE", 0.90
+
+    # 1h. AUTHORIZATION (Vakalatnama / PoA / Letter of Authorization — heading/standalone title only)
     if re.search(r"(?:^|\n)\s*(?:vakalatnama|power\s+of\s+attorney|letter\s+of\s+authori[sz]ation|board\s+resolution|authority\s+letter)\b", zone_l) or any(k in fname_l for k in ("vakalat", "power_of_attorney", "authorization", "authority_letter")):
         return "AUTHORIZATION", 0.92
 
-    # 8. PROOF OF SERVICE (heading/short slip only — never mid-pleading body mentions!)
-    if any(k in combined_zone for k in (
-        "proof of service", "speed post", "postal receipt", "india post",
-        "track consignment", "consignment no", "courier slip", "courier receipt",
-        "acknowledgment due", "service affidavit",
-    )):
-        return "PROOF_OF_SERVICE", 0.88
-
-    # 9. VERIFICATION / SUPPORTING AFFIDAVIT (heading/standalone only!)
-    is_aff_heading = bool(re.search(r"(?:^|\n)\s*(?:supporting\s+)?affidavit\b|statement\s+of\s+truth\b", zone_l))
-    if is_aff_heading or ("solemnly affirm" in head_l and len(raw) < 2000 and "plaint" not in fname_l and "petition" not in fname_l) or "affidavit" in fname_l:
+    # 1i. VERIFICATION / SUPPORTING AFFIDAVIT / SERVICE AFFIDAVIT (standalone only)
+    is_aff_heading = bool(re.search(r"(?:^|\n)\s*(?:supporting\s+|service\s+)?affidavit\b|(?:^|\n)\s*verification\b|statement\s+of\s+truth\b", zone_l))
+    if is_aff_heading or ("solemnly affirm" in head_l and len(raw) < 2000 and "plaint" not in fname_l and "petition" not in fname_l) or any(k in fname_l for k in ("affidavit", "verification")):
         return "VERIFICATION_OR_AFFIDAVIT", 0.88
 
-    # 10. Explicit ANNEXURE marker in heading zone or filename
-    if _ANNEXURE_RE.search(title_zone) or _ANNEXURE_RE.search(fname_l):
-        return "ANNEXURE", 0.88
-
-    # 11. Portal / supporting documentary records BEFORE generic pleading terms like 'complaint'
+    # 1j. Portal / supporting documentary records BEFORE MAIN_PLEADING so "Complaint Code:" never triggers "plaint"!
     if re.search(r"^\s*(?:action\s+history|online\s+rti|rti\s+online|complaint\s+code|grievance\s+(?:no|code|id)|details\s+of\s+application\s+status|date\s*/\s*time\s*:|measure\b|home\s*$)", title_l, re.M):
         return "ANNEXURE", 0.82
 
-    # 12. MAIN PLEADING (check top heading / formal salutation)
-    pleading_terms = (
-        "plaint", "writ petition", "civil suit", "suit for ", "consumer complaint",
-        "formal complaint", "complaint under section", "complaint u/s", "criminal appeal",
-        "civil appeal", "revision petition", "bail application", "anticipatory bail",
-        "written statement", "rejoinder", "replication", "counter affidavit",
-        "original application", "memorandum of appeal", "petition under article",
-        "application under section", "public grievances commission",
+    # 2. MAIN PLEADING (check top heading / formal salutation BEFORE generic annexure cues so
+    #    paragraphs referencing "Annexure P-1 enclosed herewith" never misclassify the Petition!)
+    pleading_re = re.compile(
+        r"\b(?:plaint|writ\s+petition|civil\s+suit|suit\s+for|consumer\s+complaint|"
+        r"formal\s+complaint|complaint\s+(?:under\s+section|u/s)|criminal\s+appeal|"
+        r"civil\s+appeal|revision\s+petition|bail\s+application|anticipatory\s+bail|"
+        r"written\s+statement|rejoinder|replication|counter\s+affidavit|"
+        r"original\s+application|memorandum\s+of\s+appeal|petition\s+under\s+article|"
+        r"application\s+under\s+section|public\s+grievances\s+commission)\b",
+        re.I,
     )
-    if any(k in title_l for k in pleading_terms) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or re.search(r"(?<![a-z])(?:plaint|petition|writ|bail|suit|written_statement|rejoinder)(?![a-z])", fname_l):
-        return "MAIN_PLEADING", 0.86
+    if pleading_re.search(title_zone) or (re.search(r"^\s*to\s*,", title_l) and any(k in head_l for k in ("hon'ble", "subject:", "prayer", "relief sought", "complaint"))) or re.search(r"(?<![a-z])(?:plaint|petition|writ|bail|suit|written_statement|rejoinder)(?![a-z])", fname_l):
+        # Guard: if top 120 chars explicitly start with "ANNEXURE X", it is an attached copy of an order/pleading
+        if not re.match(r"^\s*annex(?:ure)?[\s\.\-:]*[a-z0-9\-]+", title_l, re.I):
+            return "MAIN_PLEADING", 0.86
 
-    # 13. Supporting ANNEXURE documentary cues
+    # 3. SUPPORTING ANNEXURES (proof/evidence — ALWAYS classified as ANNEXURE when attached)
+    # 3a. Explicit ANNEXURE / "enclosed herewith" marker in heading zone or filename
+    if _ANNEXURE_RE.search(title_zone) or _ANNEXURE_RE.search(fname_l) or "enclosed herewith" in zone_l or "attached herewith" in zone_l:
+        return "ANNEXURE", 0.88
+
+    # 3c. Comprehensive Indian Court Evidence / Proof keywords
     annex_terms = (
-        "sale deed", "gift deed", "lease deed", "agreement to sell", "agreement",
-        "legal notice", "demand notice", "notice", "invoice", "tax invoice",
-        "bill", "receipt", "bank statement", "certificate", "impugned order",
-        "judgment", "order dated", "fir", "charge sheet", "final report",
-        "mlc", "post mortem", "medical record", "rti application", "rti request",
-        "rti appeal", "grievance", "portal printout", "representation", "driving licence",
-        "insurance", "site plan", "map", "photograph", "aadhaar", "pan card", "exhibit",
-        "atr", "action taken report", "rejection",
+        # ID proofs
+        "aadhaar", "aadhar", "uidai", "pan card", "income tax department", "voter id", "epic card",
+        "election commission", "passport", "driving licence", "driving license",
+        # Utility & communication bills
+        "electricity bill", "water bill", "phone bill", "telephone bill", "mobile bill", "gas bill",
+        "utility bill", "bill", "invoice", "tax invoice",
+        # Financial / employment
+        "bank statement", "account statement", "passbook", "salary slip", "pay slip", "payslip",
+        "cheque", "receipt",
+        # Agreements & deeds
+        "rent agreement", "tenancy agreement", "leave and license", "sale deed", "gift deed",
+        "lease deed", "agreement to sell", "agreement", "memorandum of understanding", "mou",
+        # Legal notices & postal receipts / tracking
+        "legal notice", "demand notice", "notice", "postal receipt", "speed post", "india post",
+        "track consignment", "consignment no", "tracking", "courier slip", "courier receipt",
+        "acknowledgment due", "registered post", "proof of service",
+        # Medical records & bills
+        "medical report", "medical bill", "medical record", "mlc", "post mortem", "discharge summary",
+        "prescription", "hospital", "lab report", "x-ray", "mri",
+        # Police / criminal records
+        "fir", "first information report", "dd entry", "daily diary", "charge sheet",
+        "chargesheet", "final report", "challan",
+        # Lower court orders / judgments
+        "impugned order", "lower court", "order dated", "certified copy", "judgment", "decree", "order sheet",
+        # Media, digital proofs & certificates
+        "photograph", "photo", "whatsapp", "chat", "email", "e-mail", "sms", "screenshot",
+        "certificate", "65b", "63 bsa", "site plan", "map", "exhibit",
+        # Portal / grievance / RTI / ATR docs
+        "rti application", "rti request", "rti appeal", "grievance", "portal printout",
+        "representation", "insurance", "atr", "action taken report", "rejection",
     )
-    if any(k in combined_zone for k in annex_terms) or any(k in fname_l for k in ("annex", "map", "atr", "rti", "grievance", "notice", "deed")):
-        return "ANNEXURE", 0.74
+    annex_fname_terms = (
+        "annex", "aadhaar", "aadhar", "pan", "voter", "passport", "license", "licence",
+        "bill", "bank", "statement", "salary", "payslip", "medical", "hospital",
+        "fir", "dd_entry", "chargesheet", "challan", "map", "atr", "rti", "grievance",
+        "notice", "deed", "agreement", "receipt", "postal", "speed_post", "speedpost",
+        "tracking", "courier", "photo", "whatsapp", "chat", "email", "cert", "order",
+        "judgment", "cheque", "invoice", "screenshot",
+    )
+    if any(k in combined_zone for k in annex_terms) or re.search(
+        r"(?<![a-z])(?:" + "|".join(re.escape(t) for t in annex_fname_terms) + r")(?![a-z])",
+        fname_l,
+    ):
+        return "ANNEXURE", 0.78
 
     if "hon'ble" in title_l and ("petitioner" in head_l or "plaintiff" in head_l or "complainant" in head_l):
         return "MAIN_PLEADING", 0.65
@@ -743,11 +795,7 @@ def _segment_pages_into_groups(pages: List[ExtractedPage]) -> List[DocumentGroup
       - Never splits mid-sentence continuation pages (lowercase / (d) / scanned slips).
       - Splits on fresh letterhead/portal headers, heading-anchored role shifts, or new header IDs.
     """
-    strong_split_roles = {
-        "INDEX", "COURT_FEE_STAMP", "FILING_MEMO", "URGENCY_APPLICATION",
-        "LIST_OF_DATES_SYNOPSIS", "MEMO_OF_PARTIES", "VERIFICATION_OR_AFFIDAVIT",
-        "AUTHORIZATION", "PROOF_OF_SERVICE",
-    }
+    strong_split_roles = set(CORE_PLEADING_ROLES) - {"MAIN_PLEADING"}
     groups: List[DocumentGroup] = []
     cur_group: Optional[DocumentGroup] = None
     g_seq = 0
@@ -1150,11 +1198,15 @@ def _extract_two_parties(text: str, case_title: str = "") -> Tuple[str, str]:
 
 
 def _extract_single_party_doc(text: str, doc_role: str = "") -> Tuple[str, str]:
-    """Detect (person_name, doc_type) for single-party legal instruments/deeds/affidavits."""
+    """Detect (person_name, doc_type) from top heading lines only (avoids body-text mentions)."""
     head = (text or "")[:2500]
+    # Inspect only the top 5 non-empty heading lines (capped at 300 chars) so mentions like
+    # "legal notice" inside a complaint/petition body never mislabel the output filename.
+    top_lines = "\n".join(ln.strip() for ln in head.splitlines() if ln.strip())
+    top_heading = "\n".join(top_lines.splitlines()[:5])[:300]
     doc_type = ""
     for pat, label in _DOC_TYPE_PATTERNS:
-        if re.search(pat, head[:900], re.I):
+        if re.search(pat, top_heading, re.I):
             doc_type = label
             break
     if not doc_type and doc_role == "AUTHORIZATION":
@@ -1553,10 +1605,14 @@ def _match_score(
 
 
 def _assign_missing_annexure_labels(groups: List[DocumentGroup], style: str = "P") -> None:
-    """Assign sequential Annexure labels (P-1, P-2... or A, B...) only to unlabeled ANNEXURE groups."""
-    used = {g.annexure_label.lower() for g in groups if g.annexure_label}
+    """Assign sequential Annexure labels (P-1, P-2... or A, B...) strictly to non-core ANNEXURE groups."""
+    used = {g.annexure_label.lower() for g in groups if g.annexure_label and g.role not in CORE_PLEADING_ROLES}
     idx = 0
     for g in groups:
+        # Core Pleadings are NEVER labeled as Annexures
+        if g.role in CORE_PLEADING_ROLES:
+            g.annexure_label = ""
+            continue
         if g.role != "ANNEXURE" or g.annexure_label:
             continue
         while True:
@@ -2289,6 +2345,191 @@ def _insert_source_page_lossless(out_doc: fitz.Document, src_cache: Dict[str, fi
             a4_page.insert_image(target, stream=buf.getvalue(), keep_proportion=True)
 
 
+def _canonical_annexure_code(raw: str) -> str:
+    """Normalize an annexure code to uppercase e.g. 'ANNEXURE P-1', 'ANNEXURE B', 'ANNEXURE R-2'."""
+    s = " ".join(str(raw or "").upper().split()).strip()
+    if not s:
+        return ""
+    if not s.startswith("ANNEXURE"):
+        s = re.sub(r"^ANNEX\.?\s*", "", s).strip()
+        s = f"ANNEXURE {s}"
+    return s[:28]
+
+
+def _strip_annexure_mentions(title: str, annex_code: str) -> str:
+    """Strip duplicated annexure prefix/suffix from a title so manifest labels never double-print it."""
+    s = " ".join(str(title or "").split()).strip()
+    if annex_code:
+        # Remove leading "ANNEXURE P-1:" / "Annexure B -"
+        s = re.sub(r"^\s*annex(?:ure)?[\s\.\-:]*[a-z0-9\-]+\s*[:\-—]\s*", "", s, flags=re.I).strip()
+        # Remove trailing "(Annexure B)"
+        s = re.sub(rf"\s*\(\s*{re.escape(annex_code)}\s*\)\s*$", "", s, flags=re.I).strip()
+        s = re.sub(r"\s*\(\s*annex(?:ure)?[\s\.\-:]*[a-z0-9\-]+\s*\)\s*$", "", s, flags=re.I).strip()
+    return s or "Document"
+
+
+def _build_canonical_manifest(
+    body_groups: List[DocumentGroup],
+    missing_items: Optional[List[Dict[str, Any]]],
+    *,
+    index_page_count: int,
+    strict_index_only: bool,
+    stamp_annexures: bool,
+    prefix_clean: str,
+) -> List[Dict[str, Any]]:
+    """
+    SINGLE SOURCE OF TRUTH driving:
+      1. Index table row (exact display_title + annexure_code + post-Index body_range)
+      2. PDF outline Bookmark (exact_label == Index row label + physical start_page)
+      3. On-page Annexure Stamp (annexure_code on stamp_page_idx0, NEVER on Core Pleadings!)
+    """
+    cur = index_page_count + 1
+    group_phys: Dict[str, Tuple[int, int]] = {}
+    for g in body_groups:
+        p_start = cur
+        p_end = cur + len(g.pages) - 1
+        group_phys[g.group_id] = (p_start, p_end)
+        cur = p_end + 1
+
+    # Assign sequential annexure codes strictly to non-core supporting annexures (NEVER Core Pleadings!)
+    group_annex_code: Dict[str, str] = {}
+    annex_seq = 0
+    for g in body_groups:
+        is_core = g.role in CORE_PLEADING_ROLES
+        if is_core:
+            group_annex_code[g.group_id] = ""
+            continue
+        is_annex = (g.role == "ANNEXURE") or bool(g.annexure_label) or bool(g.index_annexure)
+        if not is_annex:
+            group_annex_code[g.group_id] = ""
+            continue
+        if stamp_annexures and prefix_clean in ("P", "R"):
+            annex_seq += 1
+            group_annex_code[g.group_id] = f"ANNEXURE {prefix_clean}-{annex_seq}"
+        else:
+            raw_code = (g.index_annexure or g.annexure_label) if strict_index_only else g.annexure_label
+            if raw_code:
+                group_annex_code[g.group_id] = _canonical_annexure_code(raw_code)
+            elif not strict_index_only:
+                annex_seq += 1
+                group_annex_code[g.group_id] = f"ANNEXURE {prefix_clean}-{annex_seq}"
+            else:
+                # Strict Mode A: do not invent an Annexure label if the uploaded Index row had none
+                group_annex_code[g.group_id] = ""
+
+    manifest: List[Dict[str, Any]] = []
+    if strict_index_only:
+        combined: List[Tuple[int, Dict[str, Any]]] = []
+        for g in body_groups:
+            if g.matched_index_row is None:
+                continue
+            p_start, p_end = group_phys[g.group_id]
+            b_start = p_start - index_page_count
+            b_end = p_end - index_page_count
+            b_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
+            is_core = g.role in CORE_PLEADING_ROLES
+            annex_code = group_annex_code.get(g.group_id, "")
+            # Reference annexure column keeps uploaded Index text even for a core row,
+            # while stamp_code stays EMPTY for all Core Pleadings so they are NEVER stamped!
+            index_annex_col = annex_code or (_canonical_annexure_code(g.index_annexure) if g.index_annexure else "")
+            stamp_code = "" if is_core else annex_code
+            raw_title = " ".join((g.index_particulars or g.title).split()).strip()
+            clean_title = _strip_annexure_mentions(raw_title, index_annex_col)
+            display_title = f"{stamp_code}: {clean_title}" if stamp_code else clean_title
+            s_no_disp = g.index_raw_prefix.rstrip(".") if g.index_has_numbering else ""
+            if g.index_has_numbering and g.index_raw_prefix:
+                prefix = g.index_raw_prefix.strip()
+                exact_label = display_title if display_title.lower().startswith(prefix.lower()) else f"{prefix} {display_title}"
+            else:
+                exact_label = display_title
+
+            combined.append((
+                g.index_row_order if g.index_row_order is not None else 999,
+                {
+                    "group_id": g.group_id,
+                    "role": g.role,
+                    "is_core_pleading": is_core,
+                    "is_annexure": bool(stamp_code),
+                    "is_missing": False,
+                    "s_no": s_no_disp,
+                    "title": clean_title[:160],
+                    "display_title": display_title[:180],
+                    "exact_label": exact_label[:180],
+                    "annexure_code": stamp_code,
+                    "index_annexure_col": index_annex_col,
+                    "body_start": b_start,
+                    "body_end": b_end,
+                    "body_range": b_range,
+                    "start_page": p_start,
+                    "end_page": p_end,
+                    "stamp_page_idx0": (p_start - 1) if (stamp_annexures and stamp_code) else None,
+                },
+            ))
+        for mi in (missing_items or []):
+            m_annex = _canonical_annexure_code(str(mi.get("annexure") or "")) if mi.get("annexure") else ""
+            m_part = _strip_annexure_mentions(str(mi.get("particulars") or ""), m_annex)
+            combined.append((
+                int(mi.get("index_row_order", 998)),
+                {
+                    "group_id": "",
+                    "role": "MISSING",
+                    "is_core_pleading": False,
+                    "is_annexure": False,
+                    "is_missing": True,
+                    "s_no": str(mi.get("s_no") or ""),
+                    "title": m_part,
+                    "display_title": f"{m_part} [MISSING — NOT UPLOADED]",
+                    "exact_label": f"{m_part} [MISSING — NOT UPLOADED]",
+                    "annexure_code": "",
+                    "index_annexure_col": m_annex,
+                    "body_start": None,
+                    "body_end": None,
+                    "body_range": "Missing",
+                    "start_page": None,
+                    "end_page": None,
+                    "stamp_page_idx0": None,
+                },
+            ))
+        combined.sort(key=lambda x: x[0])
+        manifest = [entry[1] for entry in combined]
+    else:
+        # Mode B (Auto-generated INDEX): Core Pleadings first, Supporting Annexures after
+        for row_num, g in enumerate(body_groups, start=1):
+            p_start, p_end = group_phys[g.group_id]
+            b_start = p_start - index_page_count
+            b_end = p_end - index_page_count
+            b_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
+            is_core = g.role in CORE_PLEADING_ROLES
+            annex_code = "" if is_core else group_annex_code.get(g.group_id, "")
+            raw_title = " ".join((g.title or "Document").split()).strip()
+            if g.date_display and g.role == "ANNEXURE" and g.date_display not in raw_title:
+                raw_title = f"{raw_title} dated {g.date_display}"
+            clean_title = _strip_annexure_mentions(raw_title, annex_code)
+            display_title = f"{annex_code}: {clean_title}" if annex_code else clean_title
+
+            manifest.append({
+                "group_id": g.group_id,
+                "role": g.role,
+                "is_core_pleading": is_core,
+                "is_annexure": bool(annex_code),
+                "is_missing": False,
+                "s_no": str(row_num),
+                "title": clean_title[:160],
+                "display_title": display_title[:180],
+                "exact_label": display_title[:180],
+                "annexure_code": annex_code,
+                "index_annexure_col": annex_code,
+                "body_start": b_start,
+                "body_end": b_end,
+                "body_range": b_range,
+                "start_page": p_start,
+                "end_page": p_end,
+                "stamp_page_idx0": (p_start - 1) if (stamp_annexures and annex_code) else None,
+            })
+
+    return manifest
+
+
 def build_sorted_filing_pdf(
     ordered_groups: List[DocumentGroup],
     out_path: str,
@@ -2310,11 +2551,9 @@ def build_sorted_filing_pdf(
     compress_to_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Assemble the final sorted, paginated, bookmarked Indian Court PDF with:
-      - Clickable internal fitz.LINK_GOTO links inside the INDEX (both Mode A & Mode B)
-      - Strict Index-Only Bookmarking in Mode A (exact row sequence, preserved numbering
-        style or unnumbered as written, zero extra bookmarks, 1:1 target sync with links)
-      - Optional bulk annexure stamping, custom case number header, OCR text layer, and target-MB compression.
+    Assemble the final sorted, paginated, bookmarked Indian Court PDF using ONE canonical
+    manifest_items list so Index row labels, PDF outline Bookmarks, LINK_GOTO destinations,
+    and on-page Annexure Stamps match 1:1 with zero discrepancy.
     """
     overrides = overrides or {}
     removed_set = set(remove_page_uids or [])
@@ -2337,7 +2576,7 @@ def build_sorted_filing_pdf(
             group_id=g.group_id,
             role=g.role,
             title=title,
-            annexure_label=annex,
+            annexure_label="" if g.role in CORE_PLEADING_ROLES else annex,
             date_iso=g.date_iso,
             date_display=g.date_display,
             group_key=g.group_key,
@@ -2360,74 +2599,32 @@ def build_sorted_filing_pdf(
     effective_mode = mode or ("index_first" if (existing_index_groups and has_matched_index) else "hierarchy_auto_index")
     strict_index_only = (effective_mode == "index_first" and has_matched_index)
 
-    # Pre-compute exact target page numbers & build Index document + LINK_GOTO specs
+    # Single source of truth: build canonical manifest_items & render Index PDF
     index_doc: Optional[fitz.Document] = None
     index_link_specs: List[Dict[str, Any]] = []
+    manifest_items: List[Dict[str, Any]] = []
+
     if replace_index or not existing_index_groups:
         index_page_count = 1
         for _ in range(2):
-            cur = index_page_count + 1
-            group_start_pages: Dict[str, Tuple[int, int]] = {}
-            for g in body_groups:
-                p_start = cur
-                p_end = cur + len(g.pages) - 1
-                group_start_pages[g.group_id] = (p_start, p_end)
-                cur = p_end + 1
-
-            index_rows: List[Dict[str, Any]] = []
-            if strict_index_only:
-                # Strictly render the uploaded INDEX rows in original order (matched + missing)
-                combined_entries: List[Tuple[int, str, Dict[str, Any]]] = []
-                for g in body_groups:
-                    if g.matched_index_row is not None:
-                        p_start, p_end = group_start_pages[g.group_id]
-                        b_start = p_start - index_page_count
-                        b_end = p_end - index_page_count
-                        p_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
-                        s_no_disp = g.index_raw_prefix.rstrip(".") if g.index_has_numbering else ""
-                        combined_entries.append((
-                            g.index_row_order if g.index_row_order is not None else 999,
-                            "matched",
-                            {
-                                "s_no": s_no_disp,
-                                "particulars": g.index_particulars or g.title,
-                                "annexure": g.index_annexure or g.annexure_label,
-                                "page_no": p_range,
-                                "target_page_1based": p_start,
-                            },
-                        ))
-                for mi in (missing_items or []):
-                    combined_entries.append((
-                        int(mi.get("index_row_order", 998)),
-                        "missing",
-                        {
-                            "s_no": str(mi.get("s_no") or ""),
-                            "particulars": f"{mi.get('particulars', '')} [MISSING — NOT UPLOADED]",
-                            "annexure": str(mi.get("annexure") or ""),
-                            "page_no": "Missing",
-                            "target_page_1based": None,
-                        },
-                    ))
-                combined_entries.sort(key=lambda x: x[0])
-                index_rows = [entry[2] for entry in combined_entries]
-            else:
-                # Mode B (Auto-generated INDEX): include every body document in sorted hierarchy order
-                for row_num, g in enumerate(body_groups, start=1):
-                    p_start, p_end = group_start_pages[g.group_id]
-                    b_start = p_start - index_page_count
-                    b_end = p_end - index_page_count
-                    p_range = f"{b_start}" if b_start == b_end else f"{b_start}–{b_end}"
-                    part = g.title
-                    if g.date_display and g.role == "ANNEXURE" and g.date_display not in part:
-                        part = f"{part} (dt. {g.date_display})"
-                    index_rows.append({
-                        "s_no": str(row_num),
-                        "particulars": part,
-                        "annexure": g.annexure_label,
-                        "page_no": p_range,
-                        "target_page_1based": p_start,
-                    })
-
+            manifest_items = _build_canonical_manifest(
+                body_groups,
+                missing_items,
+                index_page_count=index_page_count,
+                strict_index_only=strict_index_only,
+                stamp_annexures=stamp_annexures,
+                prefix_clean=prefix_clean,
+            )
+            index_rows = [
+                {
+                    "s_no": mi["s_no"],
+                    "particulars": mi["display_title"],
+                    "annexure": mi["index_annexure_col"],
+                    "page_no": mi["body_range"],
+                    "target_page_1based": mi["start_page"],
+                }
+                for mi in manifest_items
+            ]
             if index_doc is not None:
                 index_doc.close()
             index_doc, index_link_specs = _render_index_pdf_doc(index_rows, court_name=court_name, case_title=case_title)
@@ -2436,16 +2633,25 @@ def build_sorted_filing_pdf(
             index_page_count = len(index_doc)
     else:
         index_page_count = sum(len(g.pages) for g in existing_index_groups)
+        manifest_items = _build_canonical_manifest(
+            body_groups,
+            missing_items,
+            index_page_count=index_page_count,
+            strict_index_only=strict_index_only,
+            stamp_annexures=stamp_annexures,
+            prefix_clean=prefix_clean,
+        )
 
     out_doc = fitz.open()
     src_cache: Dict[str, fitz.Document] = {}
     toc: List[List[Any]] = []
     final_items: List[Dict[str, Any]] = []
-    matched_targets: List[Tuple[DocumentGroup, int]] = []
     links_added = 0
+    matched_targets: List[Tuple[DocumentGroup, int]] = []
+    by_gid = {g.group_id: g for g in body_groups}
 
     try:
-        # 1. Place Index on Page 1
+        # 1. Place Index on Page 1 (always unnumbered)
         if index_doc is not None:
             out_doc.insert_pdf(index_doc)
         else:
@@ -2456,16 +2662,15 @@ def build_sorted_filing_pdf(
         final_items.append({
             "role": "INDEX",
             "title": "Index",
+            "exact_label": "Index",
             "annexure_label": "",
             "page_start": 1,
             "page_end": index_page_count,
-            "page_range": "1" if index_page_count == 1 else f"1–{index_page_count}",
+            "page_range": "Index",
         })
 
-        # 2. Place body groups cleanly & record exact starting page numbers
+        # 2. Place body groups losslessly in exact sorted order
         scanned_body_indices: List[int] = []
-        annex_stamp_targets: List[Tuple[int, str]] = []
-        annex_seq = 0
         for g in body_groups:
             start_page_1based = len(out_doc) + 1
             for pg in g.pages:
@@ -2477,18 +2682,8 @@ def build_sorted_filing_pdf(
                 if pg.is_scanned and not pg.has_ocr_text:
                     scanned_body_indices.append(p_idx_out)
             end_page_1based = len(out_doc)
-
-            if stamp_annexures and (g.role == "ANNEXURE" or g.annexure_label):
-                annex_seq += 1
-                stamp_lbl = g.annexure_label.strip() if g.annexure_label else f"ANNEXURE {prefix_clean}-{annex_seq}"
-                if prefix_clean in ("P", "R") and stamp_annexures:
-                    # Sequential stamp override when user explicitly chooses Stamp All Annexures with P/R prefix
-                    stamp_lbl = f"ANNEXURE {prefix_clean}-{annex_seq}"
-                annex_stamp_targets.append((start_page_1based - 1, stamp_lbl))
-
             if g.matched_index_row is not None:
                 matched_targets.append((g, start_page_1based))
-
             final_items.append({
                 "group_id": g.group_id,
                 "role": g.role,
@@ -2500,28 +2695,19 @@ def build_sorted_filing_pdf(
                 "is_extra": g.is_extra,
             })
 
-            # Mode B: 1:1 flat TOC matching every generated INDEX row (no extra parent nodes)
-            if not strict_index_only:
-                if g.role == "ANNEXURE" and g.annexure_label:
-                    bm_title = f"{g.annexure_label} — {g.title}"
-                else:
-                    bm_title = g.title
-                toc.append([1, bm_title[:105], start_page_1based])
+        # 3. Build PDF Outline Bookmarks (TOC) strictly from canonical manifest_items (1:1 zero mismatch!)
+        seen_bm: set[Tuple[str, int]] = {("index", 1)}
+        for mi in manifest_items:
+            if mi["is_missing"] or not isinstance(mi["start_page"], int):
+                continue
+            bm_title = mi["exact_label"]
+            dedup_key = (bm_title.lower(), mi["start_page"])
+            if dedup_key in seen_bm:
+                continue
+            seen_bm.add(dedup_key)
+            toc.append([1, bm_title, mi["start_page"]])
 
-        # Mode A (Strict Index-Only Bookmarking): ONLY matched Index rows in exact original order,
-        # preserving original numbering style (or unnumbered if Index had none), zero extras!
-        if strict_index_only:
-            seen_bm: set[Tuple[str, int]] = {("index", 1)}
-            matched_targets.sort(key=lambda pair: pair[0].index_row_order if pair[0].index_row_order is not None else 999)
-            for g, p1 in matched_targets:
-                bm_title = _format_index_bookmark_title(g)
-                dedup_key = (bm_title.lower(), p1)
-                if dedup_key in seen_bm:
-                    continue
-                seen_bm.add(dedup_key)
-                toc.append([1, bm_title, p1])
-
-        # 3. Insert clickable internal LINK_GOTO links inside the INDEX
+        # 4. Insert clickable internal LINK_GOTO links inside the INDEX
         total_pages = len(out_doc)
         if index_doc is not None:
             for spec in index_link_specs:
@@ -2538,7 +2724,7 @@ def build_sorted_filing_pdf(
         elif strict_index_only:
             links_added = _overlay_links_on_uploaded_index(out_doc, index_page_count, matched_targets)
 
-        # 4. Continuous clean pagination strictly AFTER Index (Page 1 of M, transparent top-right margin)
+        # 5. Transparent post-Index pagination, optional case header, and canonical on-page Annexure Stamps
         body_total = total_pages - index_page_count
         if enable_pagination and body_total > 0:
             for p_idx in range(index_page_count, total_pages):
@@ -2546,16 +2732,20 @@ def build_sorted_filing_pdf(
         if case_header and body_total > 0:
             for p_idx in range(index_page_count, total_pages):
                 _stamp_case_header(out_doc[p_idx], case_header)
-        if annex_stamp_targets:
-            for p_idx0, lbl in annex_stamp_targets:
-                if 0 <= p_idx0 < total_pages:
-                    _stamp_annexure_badge(out_doc[p_idx0], lbl)
+
+        stamped_count = 0
+        for mi in manifest_items:
+            p_idx0 = mi.get("stamp_page_idx0")
+            annex_code = mi.get("annexure_code") or ""
+            if p_idx0 is not None and annex_code and not mi["is_core_pleading"] and 0 <= p_idx0 < total_pages:
+                _stamp_annexure_badge(out_doc[p_idx0], annex_code)
+                stamped_count += 1
 
         ocr_notice = ""
         if enable_ocr:
             ocr_notice = _apply_ocr_text_layer_if_available(out_doc, scanned_body_indices)
 
-        # 5. Exact PDF Outline Bookmarks (TOC)
+        # 6. Exact PDF Outline Bookmarks (TOC)
         if toc:
             out_doc.set_toc(toc)
 
@@ -2576,6 +2766,7 @@ def build_sorted_filing_pdf(
     return {
         "total_pages": total_pages,
         "items": final_items,
+        "manifest_items": manifest_items,
         "toc": toc,
         "index_pages": index_page_count,
         "index_links_count": links_added,
@@ -2584,5 +2775,5 @@ def build_sorted_filing_pdf(
         "compressed": compressed,
         "compress_note": compress_note,
         "file_size_mb": final_mb,
-        "stamped_annexures_count": len(annex_stamp_targets),
+        "stamped_annexures_count": stamped_count,
     }

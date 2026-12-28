@@ -657,6 +657,15 @@
             <button id="emOpenKitBtn" class="btn btn-secondary btn-lg" type="button">${window.eMunshiLang === "hi" ? "📋 ई-फाइलिंग रेडी किट →" : "📋 e-Filing Ready Kit →"}</button>
           </div>
           <div id="emDownloadHint" class="em-dl-hint hidden" role="status" aria-live="polite"></div>
+          <div id="emDlProgressWrap" class="em-dl-progress-wrap hidden" role="status" aria-live="polite">
+            <div class="em-dl-progress-meta">
+              <span id="emDlProgressLabel">Downloading…</span>
+              <span id="emDlProgressStats">0%</span>
+            </div>
+            <div class="em-dl-progress-track">
+              <div id="emDlProgressFill" class="em-dl-progress-fill"></div>
+            </div>
+          </div>
 
           <div id="emCompliancePanel" class="em-preflight-panel hidden" aria-live="polite">
             <div class="em-preflight-head">
@@ -1017,7 +1026,7 @@
         if (seenFiles.has(p.file.id)) return;
         seenFiles.add(p.file.id);
         const titleLow = `${p.bookmark || ""} ${p.file.name || ""}`.toLowerCase();
-        if (/\b(index|plaint|petition|complaint|affidavit|vakalat|memo of parties|synopsis)\b/.test(titleLow)) return;
+        if (/\b(index|urgency|urgent application|memo of parties|court fee|list of dates|synopsis|plaint|petition|complaint|appeal|application|affidavit|verification|vakalat|process fee)\b/.test(titleLow)) return;
         seq++;
         const lbl = `ANNEXURE ${safePrefix}-${seq}`;
         p.annexure = lbl;
@@ -1908,6 +1917,7 @@
       pendingRemoveUids = new Set();
       pendingRotateMap = {};
       setDownloadBtnState("idle", "");
+      hideDownloadProgress();
       renderFileList();
       setStatus("");
     });
@@ -2349,6 +2359,7 @@
           el.textContent = idle;
         });
         setDownloadHint("", "", false);
+        hideDownloadProgress();
       }
     }
 
@@ -2359,6 +2370,118 @@
       const m = cd.match(/filename="?([^";]+)"?/i);
       if (m && m[1]) return m[1].trim().replace(/[\\/:*?"<>|]/g, " ");
       return fallbackName || "sorted_court_filing.pdf";
+    }
+
+    function hideDownloadProgress() {
+      const wrap = $("emDlProgressWrap");
+      const fill = $("emDlProgressFill");
+      if (wrap) wrap.classList.add("hidden");
+      if (fill) {
+        fill.classList.remove("indeterminate");
+        fill.style.width = "0%";
+      }
+    }
+
+    function updateDownloadProgress(loadedBytes, totalBytes, etaText, pctOverride) {
+      const wrap = $("emDlProgressWrap");
+      const fill = $("emDlProgressFill");
+      const lbl = $("emDlProgressLabel");
+      const stats = $("emDlProgressStats");
+      if (!wrap || !fill) return;
+      wrap.classList.remove("hidden");
+      const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(2);
+      if (totalBytes > 0) {
+        const pct = pctOverride != null ? pctOverride : Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
+        const totalMb = (totalBytes / (1024 * 1024)).toFixed(2);
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${pct}%`;
+        if (lbl) lbl.textContent = pct >= 100 ? "Download complete ✓" : `Downloading ${pct}%…`;
+        if (stats) stats.textContent = `${loadedMb} MB / ${totalMb} MB${etaText ? ` · ${etaText}` : ""}`;
+        const dl1 = $("emDownloadBtn");
+        const dl2 = $("emDownloadBtn2");
+        if (pct < 100) {
+          [dl1, dl2].filter(Boolean).forEach((el) => {
+            el.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>Downloading ${pct}%…</span>`;
+          });
+        }
+      } else {
+        fill.classList.add("indeterminate");
+        if (lbl) lbl.textContent = "Downloading court PDF…";
+        if (stats) stats.textContent = `${loadedMb} MB downloaded`;
+        const dl1 = $("emDownloadBtn");
+        const dl2 = $("emDownloadBtn2");
+        [dl1, dl2].filter(Boolean).forEach((el) => {
+          el.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>${loadedMb} MB…</span>`;
+        });
+      }
+    }
+
+    function formatEta(seconds) {
+      if (!Number.isFinite(seconds) || seconds < 0) return "";
+      if (seconds < 1) return "<1s left";
+      if (seconds < 60) return `~${Math.ceil(seconds)}s left`;
+      const m = Math.floor(seconds / 60);
+      const s = Math.ceil(seconds % 60);
+      return `~${m}m ${s}s left`;
+    }
+
+    async function readResponseWithProgress(res) {
+      const contentLen = parseInt(res.headers.get("Content-Length") || "0", 10) || 0;
+      if (!res.body || typeof res.body.getReader !== "function") {
+        updateDownloadProgress(0, contentLen, "");
+        const blob = await res.blob();
+        updateDownloadProgress(blob.size, blob.size, "", 100);
+        return blob;
+      }
+
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      const samples = [{ t: performance.now(), b: 0 }];
+      let lastUiUpdate = 0;
+
+      updateDownloadProgress(0, contentLen, "");
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          chunks.push(value);
+          received += value.byteLength;
+          const now = performance.now();
+          samples.push({ t: now, b: received });
+          while (samples.length > 2 && now - samples[0].t > 1500) {
+            samples.shift();
+          }
+          if (now - lastUiUpdate >= 60) {
+            lastUiUpdate = now;
+            let eta = "";
+            if (contentLen > 0 && samples.length >= 2) {
+              const dt = (now - samples[0].t) / 1000;
+              const db = received - samples[0].b;
+              if (dt > 0.08 && db > 0) {
+                const bps = db / dt;
+                eta = formatEta((contentLen - received) / bps);
+              }
+            }
+            updateDownloadProgress(received, contentLen, eta);
+          }
+        }
+      }
+
+      updateDownloadProgress(received, contentLen || received, "", 100);
+      return new Blob(chunks, { type: "application/pdf" });
+    }
+
+    function downloadBlob(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
     }
 
     async function runHomeAutoSortAndDownload() {
@@ -2467,17 +2590,20 @@
       const ocrNotice = buildRes.headers.get("X-OCR-Notice") || "";
       const compressNote = buildRes.headers.get("X-Compress-Note") || "";
       renderHomeSortReport(data, totalPages);
-      const pdfBytes = new Uint8Array(await buildRes.arrayBuffer());
-      downloadBytes(pdfBytes, outFilename);
 
-      // Step 3: Confirmation badge + auto reset
+      // Stream PDF bytes with live progress bar + rolling ETA; trigger Save ONLY at 100%
+      setStatus("Downloading processed court PDF…", "info");
+      const pdfBlob = await readResponseWithProgress(buildRes);
+      downloadBlob(pdfBlob, outFilename);
+
+      // Step 3: Confirmation badge + auto reset (clears progress bar via dlResetTimer)
       setDownloadBtnState("done", `Download started ✓ (${outFilename})`);
       const dupCnt = Array.isArray(data.duplicates) ? data.duplicates.length : 0;
       const missCnt = Array.isArray(data.missing_items) ? data.missing_items.length : 0;
       const modeShort = data.mode === "index_first" ? "INDEX moved to Page 1" : "Auto-generated Page-1 INDEX";
       const extras = [compressNote, ocrNotice].filter(Boolean).join(" · ");
       setStatus(
-        `Downloaded ${outFilename} (${formatSize(pdfBytes.length)}${totalPages ? ` · ${totalPages} pages` : ""} · ${modeShort} · ${dupCnt} duplicate(s) skipped · ${missCnt} missing${extras ? ` · ${extras}` : ""}). Temp server files permanently deleted.`,
+        `Downloaded ${outFilename} (${formatSize(pdfBlob.size)}${totalPages ? ` · ${totalPages} pages` : ""} · ${modeShort} · ${dupCnt} duplicate(s) skipped · ${missCnt} missing${extras ? ` · ${extras}` : ""}). Temp server files permanently deleted.`,
         "ok"
       );
       const rep = $("emSortReport");
@@ -2521,7 +2647,7 @@
             if (seenF.has(it.file.id)) return;
             seenF.add(it.file.id);
             const tl = `${it.bookmark || ""} ${it.file.name || ""}`.toLowerCase();
-            if (/\b(index|plaint|petition|complaint|affidavit|vakalat|memo of parties|synopsis)\b/.test(tl)) return;
+            if (/\b(index|urgency|urgent application|memo of parties|court fee|list of dates|synopsis|plaint|petition|complaint|appeal|application|affidavit|verification|vakalat|process fee)\b/.test(tl)) return;
             seq++;
             it.annexure = `ANNEXURE ${pfx}-${seq}`;
           });
@@ -2580,6 +2706,7 @@
         succeeded = true;
       } catch (err) {
         console.error(err);
+        hideDownloadProgress();
         failedMsg = err.message || "Unexpected error";
         setStatus("Could not build PDF: " + failedMsg, "err");
       } finally {

@@ -121,12 +121,13 @@ def test_mode_b_auto_index_links_and_toc_sync() -> None:
             "AUTHORIZATION",
             "ANNEXURE",
             "ANNEXURE",
-            "PROOF_OF_SERVICE",
+            "ANNEXURE",
         ], f"Unexpected order: {roles}"
 
         annexes = [it for it in report["items"] if it["role"] == "ANNEXURE"]
         assert annexes[0]["date_iso"] == "2022-02-10" and annexes[0]["annexure_label"] == "Annexure P-1"
         assert annexes[1]["date_iso"] == "2024-08-15" and annexes[1]["annexure_label"] == "Annexure P-2"
+        assert annexes[2]["date_iso"] == "2024-08-20" and annexes[2]["annexure_label"] == "Annexure P-3"
 
         out_pdf = os.path.join(tmp, "out_civil.pdf")
         meta = build_sorted_filing_pdf(
@@ -169,7 +170,7 @@ def test_mode_b_auto_index_links_and_toc_sync() -> None:
             assert toc[0][1] == "Index" and toc[0][2] == 1
             assert len(toc) == 1 + len(report["items"])  # 1:1 flat, no extra parent node
             assert link_targets == toc_body_pages == {2, 4, 5, 6, 7, 8}
-            assert len(links) == (4 * 2) + (2 * 3)  # 4 non-annex rows (part+page) + 2 annex rows (part+annex+page)
+            assert len(links) == (3 * 2) + (3 * 3)  # 3 core pleading rows (part+page) + 3 annex rows (part+annex+page)
         finally:
             doc.close()
     print("MODE_B_AUTO_INDEX_LINKS_AND_TOC_OK")
@@ -231,7 +232,7 @@ def test_mode_a_numbered_index_strict_toc_and_links() -> None:
             assert len(toc1) == 4
             assert toc1[0] == [1, "Index", 1]
             assert toc1[1][1].startswith("1. ") and toc1[1][2] == 2
-            assert toc1[2][1].startswith("3. ") and "Annexure B" in toc1[2][1] and toc1[2][2] == 3
+            assert toc1[2][1].startswith("3. ") and "ANNEXURE B" in toc1[2][1].upper() and toc1[2][2] == 3
             assert toc1[3][1].startswith("4. ") and toc1[3][2] == 5
             assert not any("Annexures" == t[1] for t in toc1)
             assert not any("Scan Letter" in t[1] for t in toc1)
@@ -304,7 +305,7 @@ def test_mode_a_unnumbered_index_no_invented_prefixes() -> None:
             for _, title, _ in toc[1:]:
                 assert not re.match(r"^\d+[\.\)\s]", title), f"Invented numbering prefix found in '{title}'"
             assert toc[1][1] == "Consumer Complaint" and toc[1][2] == 2
-            assert toc[2][1] == "Grievance Portal Record (Annexure B)" and toc[2][2] == 3
+            assert toc[2][1] == "ANNEXURE B: Grievance Portal Record" and toc[2][2] == 3
             assert toc[3][1] == "Speed Post Receipt" and toc[3][2] == 4
             assert links == {2, 3, 4} == {t[2] for t in toc[1:]}
         finally:
@@ -521,8 +522,98 @@ def test_six_efiling_features() -> None:
         assert "Ramesh Kumar vs Mohan Lal Enterprises.pdf" in (rb.headers.get("content-disposition") or "")
         assert "X-Output-Filename" in (rb.headers.get("access-control-expose-headers") or "")
         assert rb.headers.get("x-zero-retention-deleted") == "true"
+        assert "Content-Length" in (rb.headers.get("access-control-expose-headers") or "")
+        assert int(rb.headers.get("content-length") or 0) == len(rb.content)
 
     print("SIX_EFILING_FEATURES_OK")
+
+
+def test_advocate_pleading_vs_annexure_and_manifest_sync() -> None:
+    """Assert core pleadings are NEVER stamped, all evidence types are annexures, and Index/TOC/Stamp match 1:1."""
+    from backend.legal_sorter import CORE_PLEADING_ROLES, classify_text_role
+
+    core_samples = [
+        ("INDEX\nS.No. | Particulars | Annexure | Page No.", "index.pdf", "INDEX"),
+        ("URGENCY APPLICATION\nApplication for urgent hearing.", "urgent.pdf", "URGENCY_APPLICATION"),
+        ("MEMO OF PARTIES\nA v. B", "memo.pdf", "MEMO_OF_PARTIES"),
+        ("E-COURT FEE RECEIPT\nSHCIL Stamp Duty paid Rs. 500", "court_fee.pdf", "COURT_FEE_STAMP"),
+        ("SYNOPSIS AND LIST OF DATES\nDates and events", "synopsis.pdf", "LIST_OF_DATES_SYNOPSIS"),
+        ("WRIT PETITION\nPetitioner states Aadhaar & Legal Notice are enclosed herewith as Annexure P-1.", "petition.pdf", "MAIN_PLEADING"),
+        ("SUPPORTING AFFIDAVIT\nI solemnly affirm on oath.", "affidavit.pdf", "VERIFICATION_OR_AFFIDAVIT"),
+        ("VERIFICATION\nVerified at New Delhi on this day.", "verification.pdf", "VERIFICATION_OR_AFFIDAVIT"),
+        ("VAKALATNAMA\nI hereby appoint Counsel.", "vakalatnama.pdf", "AUTHORIZATION"),
+        ("PROCESS FEE FORM\nTalbana paid for summons.", "process_fee.pdf", "PROCESS_FEE"),
+    ]
+    for txt, fn, expected in core_samples:
+        role, _ = classify_text_role(txt, fn)
+        assert role == expected and role in CORE_PLEADING_ROLES, f"Core sample '{fn}' got {role}, expected {expected}"
+
+    evidence_samples = [
+        ("UNIQUE IDENTIFICATION AUTHORITY OF INDIA\nAadhaar Card No. XXXX", "id1.pdf"),
+        ("INCOME TAX DEPARTMENT\nPAN Card", "pan_card.pdf"),
+        ("ELECTION COMMISSION OF INDIA\nVoter ID / EPIC Card", "epic.pdf"),
+        ("PASSPORT\nRepublic of India", "passport.pdf"),
+        ("BSES Electricity Bill for Month of Nov 2026", "elec_bill.pdf"),
+        ("Bank Statement for Account ending 4421", "bank_stmt.pdf"),
+        ("RENT AGREEMENT\nExecuted between Landlord and Tenant", "rent.pdf"),
+        ("LEGAL NOTICE\nDated 12.10.2026 demanding dues", "notice.pdf"),
+        ("INDIA POST SPEED POST RECEIPT\nConsignment No. ED999999999IN", "postal.pdf"),
+        ("DISCHARGE SUMMARY\nApollo Hospital Medical Report & Bill", "med.pdf"),
+        ("FIRST INFORMATION REPORT\nFIR No. 112/2026 PS Saket", "fir.pdf"),
+        ("DD Entry No. 45 dated 01.09.2026", "dd.pdf"),
+        ("CHARGE SHEET / Final Report u/s 193 BNSS", "cs.pdf"),
+        ("Certified Copy of Lower Court Order dated 15.08.2026", "order.pdf"),
+        ("Salary Slip for September 2026", "salary.pdf"),
+        ("WhatsApp Chat screenshot between parties", "chat.pdf"),
+        ("Certificate under Section 63 BSA / 65B IEA", "cert.pdf"),
+        ("Document enclosed herewith regarding site visit", "misc_enc.pdf"),
+    ]
+    for txt, fn in evidence_samples:
+        role, _ = classify_text_role(txt, fn)
+        assert role == "ANNEXURE", f"Evidence sample '{fn}' got {role}, expected ANNEXURE"
+
+    # End-to-end 1:1 manifest test (Core Pleadings unstamped, Annexures stamped P-1..P-3)
+    with tempfile.TemporaryDirectory() as tmp:
+        entries = [
+            {"filename": "urgency.pdf", "path": _make_text_pdf(os.path.join(tmp, "urgency.pdf"), ["URGENCY APPLICATION\nRequest for urgent listing."])},
+            {"filename": "memo.pdf", "path": _make_text_pdf(os.path.join(tmp, "memo.pdf"), ["MEMO OF PARTIES\nAsha Devi v. Rajendra Singh"])},
+            {"filename": "petition.pdf", "path": _make_text_pdf(os.path.join(tmp, "petition.pdf"), ["WRIT PETITION\nAsha Devi v. Rajendra Singh\nCopy of Aadhaar enclosed herewith as Annexure P-1."])},
+            {"filename": "affidavit.pdf", "path": _make_text_pdf(os.path.join(tmp, "affidavit.pdf"), ["SUPPORTING AFFIDAVIT\nI solemnly affirm."])},
+            {"filename": "vakalatnama.pdf", "path": _make_text_pdf(os.path.join(tmp, "vakalatnama.pdf"), ["VAKALATNAMA\nCounsel appointed."])},
+            {"filename": "process_fee.pdf", "path": _make_text_pdf(os.path.join(tmp, "process_fee.pdf"), ["PROCESS FEE FORM\nTalbana attached."])},
+            {"filename": "notice.pdf", "path": _make_text_pdf(os.path.join(tmp, "notice.pdf"), ["LEGAL NOTICE\nDated 12.10.2026\nDemand notice."])},
+            {"filename": "aadhaar.pdf", "path": _make_text_pdf(os.path.join(tmp, "aadhaar.pdf"), ["AADHAAR CARD\nDated 01.01.2020\nID Proof copy."])},
+            {"filename": "bank.pdf", "path": _make_text_pdf(os.path.join(tmp, "bank.pdf"), ["BANK STATEMENT\nDated 05.11.2026\nStatement copy."])},
+        ]
+        rep = analyze_legal_bundle(entries, use_ai=False, annexure_style="P")
+        out_pdf = os.path.join(tmp, "manifest_sync.pdf")
+        meta = build_sorted_filing_pdf(
+            rep["_groups"], out_pdf,
+            court_name=rep["court_name"], case_title=rep["case_title"],
+            stamp_annexures=True, annexure_prefix="P", mode=rep["mode"],
+        )
+        manifest = meta["manifest_items"]
+        assert meta["stamped_annexures_count"] == 3
+        doc = fitz.open(out_pdf)
+        try:
+            idx_text = " ".join(doc[0].get_text("text").split())
+            toc = doc.get_toc()
+            toc_map = {t[2]: t[1] for t in toc[1:]}
+            for mi in manifest:
+                # Bookmark label matches manifest exact_label verbatim
+                assert toc_map[mi["start_page"]] == mi["exact_label"], f"TOC mismatch: {toc_map[mi['start_page']]} != {mi['exact_label']}"
+                # Index row contains canonical title & annexure code
+                assert mi["title"][:28] in idx_text, f"Missing title in Index: {mi['title']}"
+                if mi["is_core_pleading"]:
+                    pg_txt = doc[mi["start_page"] - 1].get_text("text")
+                    assert "ANNEXURE P-" not in pg_txt and "ANNEXURE R-" not in pg_txt, f"Core pleading stamped! {mi}"
+                elif mi["is_annexure"]:
+                    assert mi["annexure_code"] in idx_text
+                    assert mi["annexure_code"] in doc[mi["stamp_page_idx0"]].get_text("text")
+        finally:
+            doc.close()
+
+    print("ADVOCATE_CLASSIFICATION_AND_MANIFEST_SYNC_OK")
 
 
 if __name__ == "__main__":
@@ -532,4 +623,5 @@ if __name__ == "__main__":
     test_offline_fallback_and_api_roundtrip()
     test_spaced_digit_id_grouping()
     test_six_efiling_features()
+    test_advocate_pleading_vs_annexure_and_manifest_sync()
     print("ALL_LEGAL_SORTER_TESTS_PASSED")

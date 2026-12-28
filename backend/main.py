@@ -114,6 +114,7 @@ app.add_middleware(
         "X-Compressed",
         "X-Compress-Note",
         "Content-Disposition",
+        "Content-Length",
     ],
 )
 
@@ -1479,6 +1480,7 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
             compress_to_mb=req.compress_to_mb,
         )
         safe_ascii = lambda v: "".join(ch for ch in str(v or "") if 32 <= ord(ch) <= 126)[:180]
+        file_size_bytes = os.path.getsize(out_path)
         background_tasks.add_task(_cleanup_job, req.job_id)
         return FileResponse(
             out_path,
@@ -1487,6 +1489,7 @@ async def api_legal_sort_build(req: LegalSortBuildRequest, background_tasks: Bac
             background=background_tasks,
             headers={
                 "Content-Disposition": f'attachment; filename="{safe_ascii(out_filename)}"',
+                "Content-Length": str(file_size_bytes),
                 "X-Output-Filename": safe_ascii(out_filename),
                 "X-Zero-Retention-Deleted": "true",
                 "X-Total-Pages": str(meta["total_pages"]),
