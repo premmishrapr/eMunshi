@@ -3618,10 +3618,16 @@ kbd {
   }
 }
 
+/* Single-line subtle hint under main dropzone (no duplicate upload card) */
+.em-empty-hint {
+  margin: 8px 2px 0;
+  text-align: center;
+}
+
 @media (max-width: 640px) {
   .btn-lg,
   .ux-feedback-fab,
-  #emEmptyCtaBtn {
+  #emSelectBtn {
     min-height: 48px;
   }
   .em-primary-actions .btn {

@@ -764,11 +764,7 @@
             <div class="em-progress-track"><div id="emProgressFill" class="em-progress-fill"></div></div>
           </div>
 
-          <div id="emFileEmpty" class="empty-state">
-            <div class="empty-title" id="emEmptyTitle">${escHtml(L("emptyTitle"))}</div>
-            <div class="empty-sub" id="emEmptySub">${escHtml(L("emptySub"))}</div>
-            <button type="button" class="btn btn-primary btn-sm" id="emEmptyCtaBtn" style="margin-top:10px;">+ Select PDFs / Scans</button>
-          </div>
+          <p id="emEmptyHint" class="field-hint em-empty-hint">${escHtml(L("emptySub"))}</p>
 
           <div id="emFileListWrap" class="em-section hidden">
             <div class="em-section-head">
@@ -1150,8 +1146,7 @@
       setTxt("emDropSub", "dropSub");
       setTxt("emSelectBtn", "selectBtn");
       setTxt("emClearBtn", "clearBtn");
-      setTxt("emEmptyTitle", "emptyTitle");
-      setTxt("emEmptySub", "emptySub");
+      setTxt("emEmptyHint", "emptySub");
       setTxt("emDeepScanBtn", "scanBtn");
       setTxt("emResumeScanBtn", "resumeBtn");
       setTxt("emOptAutoSortTitle", "optAutoSortTitle");
@@ -1582,7 +1577,8 @@
 
     function renderFileList() {
       const hasFiles = filesList.length > 0;
-      $("emFileEmpty").classList.toggle("hidden", hasFiles);
+      const emptyHint = $("emEmptyHint");
+      if (emptyHint) emptyHint.classList.toggle("hidden", hasFiles);
       $("emFileListWrap").classList.toggle("hidden", !hasFiles);
       $("emBookmarksWrap").classList.toggle("hidden", !hasFiles);
       $("emClearBtn").classList.toggle("hidden", !hasFiles);
@@ -3363,7 +3359,6 @@
 
     $("emDownloadBtn").addEventListener("click", exportFinalPdf);
     $("emDownloadBtn2").addEventListener("click", exportFinalPdf);
-    if ($("emEmptyCtaBtn")) $("emEmptyCtaBtn").addEventListener("click", () => fileInput.click());
     if ($("emCancelProcBtn")) $("emCancelProcBtn").addEventListener("click", cancelActiveOperation);
     if ($("emCancelScanBtn")) $("emCancelScanBtn").addEventListener("click", cancelActiveOperation);
     if ($("emPresetSelect")) $("emPresetSelect").addEventListener("change", () => applyCourtPresetConfig($("emPresetSelect").value));

@@ -115,9 +115,11 @@ def main() -> int:
             )
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-            # 1. Initial Load & Empty State
+            # 1. Initial Load & Single Dropzone (no duplicate upload box)
             page.goto(URL, wait_until="networkidle", timeout=30000)
-            page.wait_for_selector("#emEmptyCtaBtn", state="visible", timeout=10000)
+            page.wait_for_selector("#emSelectBtn", state="visible", timeout=10000)
+            assert page.locator("#emFileEmpty").count() == 0, "Duplicate #emFileEmpty box should be removed"
+            assert page.locator("#emEmptyCtaBtn").count() == 0, "Duplicate #emEmptyCtaBtn should be removed"
             page.wait_for_timeout(450)
             cls_val = page.evaluate("Number((window.__emCls || 0).toFixed(4))")
             assert cls_val <= 0.1, f"CLS too high: {cls_val}"
@@ -127,7 +129,7 @@ def main() -> int:
             assert "Processed Locally" in page.content(), "Missing Processed Locally badge"
             assert "Karkardooma Courts" in page.content(), "Missing KKD wording"
             assert "Hold to Confirm" not in page.content(), "Unexpected Hold to Confirm button"
-            results.append(f"PASS 1: Load + empty state + CLS={cls_val} + KKD/email-only badges")
+            results.append(f"PASS 1: Load + single dropzone + CLS={cls_val} + KKD/email-only badges")
 
             # 2. Upload synthetic PDFs + Court Preset switching
             page.set_input_files("#emFileInput", demo_files)
