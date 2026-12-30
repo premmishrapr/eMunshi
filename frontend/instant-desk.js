@@ -30,10 +30,26 @@
   const SMART_API_TIMEOUT_MS = 90000;
 
   const PRESETS = {
-    district: { labelEn: "District Court (e-Filing 3.0) — 20 MB", labelHi: "जिला न्यायालय (ई-फाइलिंग 3.0) — 20 MB", maxMb: 20 },
-    high_court: { labelEn: "High Court — 25 MB", labelHi: "उच्च न्यायालय — 25 MB", maxMb: 25 },
-    supreme_court: { labelEn: "Supreme Court — 20 MB", labelHi: "सर्वोच्च न्यायालय — 20 MB", maxMb: 20 },
-    nclt: { labelEn: "NCLT / Tribunals — 25 MB", labelHi: "NCLT / न्यायाधिकरण — 25 MB", maxMb: 25 },
+    district: {
+      labelEn: "Delhi District Courts (e-Filing 3.0) — 20 MB",
+      labelHi: "दिल्ली जिला न्यायालय (ई-फाइलिंग 3.0) — 20 MB",
+      maxMb: 20, prefix: "P", margins: '0.9" left · 0.65" top/bot', compLevel: "Balanced", bmRule: "Index + Pleadings + Annexures",
+    },
+    high_court: {
+      labelEn: "Delhi High Court — 25 MB",
+      labelHi: "दिल्ली उच्च न्यायालय — 25 MB",
+      maxMb: 25, prefix: "P", margins: '1.0" left · 0.75" top/bot', compLevel: "High Readability", bmRule: "Full e-Filing Outline Mandatory",
+    },
+    supreme_court: {
+      labelEn: "Supreme Court — 20 MB",
+      labelHi: "सर्वोच्च न्यायालय — 20 MB",
+      maxMb: 20, prefix: "P", margins: '1.05" left · 0.80" top/bot', compLevel: "High Readability", bmRule: "Paperbook Index + Bookmarks",
+    },
+    nclt: {
+      labelEn: "NCLT / Consumer Forum — 25 MB",
+      labelHi: "NCLT / उपभोक्ता फोरम — 25 MB",
+      maxMb: 25, prefix: "A", margins: '0.9" left · 0.65" top/bot', compLevel: "Balanced", bmRule: "Annexures A-1 / C-1 Outline",
+    },
   };
 
   // Mirrors backend/court_taxonomy.py CASE_TYPE_PROFILES for instant local bundle checklist feedback
@@ -609,6 +625,99 @@
     let lastCaseChecklist = null;
     let pendingRemoveUids = new Set();
     let pendingRotateMap = {};
+    let selectedPageUid = null;
+    let activeFetchController = null;
+    let exportCancelled = false;
+    let undoStack = [];
+    let redoStack = [];
+    const MAX_UNDO = 20;
+
+    function snapshotDeskState() {
+      return {
+        files: filesList.slice(),
+        pages: pagesList.map((p) => ({
+          ...p,
+          redactions: Array.isArray(p.redactions) ? p.redactions.map((r) => ({ ...r })) : [],
+        })),
+        customBookmarks: customBookmarks.map((b) => ({ ...b })),
+        pagesDirty,
+        selectedPageUid,
+      };
+    }
+
+    function pushUndoSnapshot(label) {
+      undoStack.push({ label: label || "Edit", snap: snapshotDeskState() });
+      if (undoStack.length > MAX_UNDO) undoStack.shift();
+      redoStack = [];
+    }
+
+    function restoreDeskState(snap) {
+      if (!snap) return;
+      filesList = snap.files.slice();
+      pagesList = snap.pages.map((p) => ({
+        ...p,
+        redactions: Array.isArray(p.redactions) ? p.redactions.map((r) => ({ ...r })) : [],
+      }));
+      customBookmarks = snap.customBookmarks.map((b) => ({ ...b }));
+      pagesDirty = Boolean(snap.pagesDirty);
+      selectedPageUid = snap.selectedPageUid || (pagesList[0] ? pagesList[0].uid : null);
+      renderFileList();
+      if (!$("emPreviewWrap").classList.contains("hidden") || pagesList.length) {
+        if (pagesList.length) $("emPreviewWrap").classList.remove("hidden");
+        renderPageGrid();
+      }
+    }
+
+    function performUndo() {
+      if (!undoStack.length) {
+        if (window.eMunshiToast) window.eMunshiToast("Nothing to undo.", { type: "info", durationMs: 2000 });
+        return false;
+      }
+      const entry = undoStack.pop();
+      redoStack.push({ label: entry.label, snap: snapshotDeskState() });
+      restoreDeskState(entry.snap);
+      if (window.eMunshiToast) window.eMunshiToast(`Undid: ${entry.label}`, { type: "ok", durationMs: 2400 });
+      return true;
+    }
+
+    function performRedo() {
+      if (!redoStack.length) {
+        if (window.eMunshiToast) window.eMunshiToast("Nothing to redo.", { type: "info", durationMs: 2000 });
+        return false;
+      }
+      const entry = redoStack.pop();
+      undoStack.push({ label: entry.label, snap: snapshotDeskState() });
+      restoreDeskState(entry.snap);
+      if (window.eMunshiToast) window.eMunshiToast(`Redid: ${entry.label}`, { type: "ok", durationMs: 2400 });
+      return true;
+    }
+
+    function cancelActiveOperation() {
+      let didCancel = false;
+      if (activeFetchController) {
+        try { activeFetchController.abort(); } catch (_) {}
+        activeFetchController = null;
+        didCancel = true;
+      }
+      if (isScanning) {
+        scanEpoch++;
+        isScanning = false;
+        setProgress("", 0, 0);
+        if ($("emDeepScanBtn")) $("emDeepScanBtn").disabled = filesList.length === 0;
+        didCancel = true;
+      }
+      if (isExporting) {
+        exportCancelled = true;
+        didCancel = true;
+      }
+      if (didCancel) {
+        hideDownloadProgress();
+        setDownloadBtnState("idle", "");
+        setStatus("Cancelled active operation.", "info");
+        if (window.eMunshiToast) window.eMunshiToast("Cancelled active upload / processing.", { type: "info", durationMs: 2600 });
+      }
+      return didCancel;
+    }
 
     function renderShell() {
       const curPreset = ($("presetId") && $("presetId").value) || "district";
@@ -629,6 +738,7 @@
             </div>
             <span id="emSizePill" class="em-size-pill">0 KB / 20 MB</span>
           </div>
+          <div class="em-preset-meta" id="emPresetMeta">Margins: 0.9" left · 0.65" top/bot · Compression: Balanced · Bookmarks: Index + Pleadings + Annexures</div>
 
           <div id="emDrop" class="em-drop" role="button" tabindex="0" aria-label="Select PDFs or images">
             <div class="em-drop-icon" aria-hidden="true">📄</div>
@@ -646,7 +756,10 @@
           <div id="emProgressWrap" class="em-progress-wrap hidden" aria-live="polite">
             <div class="em-progress-label">
               <span id="emProgressText">Scanning pages…</span>
-              <span id="emProgressPct">0%</span>
+              <div class="em-prog-right">
+                <span id="emProgressPct">0%</span>
+                <button type="button" class="btn btn-ghost btn-xs em-cancel-btn" id="emCancelScanBtn" aria-label="Cancel processing">Cancel (×)</button>
+              </div>
             </div>
             <div class="em-progress-track"><div id="emProgressFill" class="em-progress-fill"></div></div>
           </div>
@@ -654,6 +767,7 @@
           <div id="emFileEmpty" class="empty-state">
             <div class="empty-title" id="emEmptyTitle">${escHtml(L("emptyTitle"))}</div>
             <div class="empty-sub" id="emEmptySub">${escHtml(L("emptySub"))}</div>
+            <button type="button" class="btn btn-primary btn-sm" id="emEmptyCtaBtn" style="margin-top:10px;">+ Select PDFs / Scans</button>
           </div>
 
           <div id="emFileListWrap" class="em-section hidden">
@@ -700,6 +814,10 @@
               <div><div class="toggle-title" id="emOptCompressTitle">Compress to fit court limit (20 MB)</div><div class="toggle-sub">Shrinks heavy scan images while keeping text readable</div></div>
             </label>
             <label class="toggle-card">
+              <input id="emOptSmartSplit" type="checkbox" checked />
+              <div><div class="toggle-title">Auto-Split by Size (Keep Annexures Intact)</div><div class="toggle-sub">Splits large bundles cleanly between annexures, never mid-way</div></div>
+            </label>
+            <label class="toggle-card">
               <input id="emOptOcr" type="checkbox" />
               <div><div class="toggle-title" id="emOptOcrTitle">Make PDF Searchable (OCR)</div><div class="toggle-sub">English + Hindi (Devanagari) with graceful fallback</div></div>
             </label>
@@ -739,6 +857,42 @@
             <input id="emCaseHeader" class="text-input text-sm em-case-header-input" type="text" maxlength="64" placeholder="Optional Case No. Header (e.g., CS (Comm) 124/2026)" />
           </div>
 
+          <div class="em-power-toolbar">
+            <div class="em-comp-slider-wrap">
+              <label for="emCompTargetSlider" class="field-hint"><strong>Target Size:</strong> <span id="emCompTargetVal">20 MB</span></label>
+              <input id="emCompTargetSlider" type="range" min="5" max="25" step="1" value="20" class="em-comp-slider" aria-label="Target compression size in MB" />
+              <button type="button" class="chip-btn" id="emFit20Btn">Fit &lt; 20 MB</button>
+              <button type="button" class="chip-btn" id="emFit10Btn">Fit &lt; 10 MB</button>
+            </div>
+            <div class="em-tool-btns">
+              <button type="button" class="btn btn-secondary btn-sm" id="emFixAllRotBtn" title="Auto-fix mixed portrait/landscape scan rotations">↻ Fix All Rotations</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="emCleanDupBlankBtn" title="Scan & highlight blank/duplicate pages locally">🧹 Blanks &amp; Dupes</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="emCompareBtn" title="Before/After deskew & compression slider">⇄ Before / After</button>
+              <div class="ux-popover-anchor">
+                <button type="button" class="btn btn-secondary btn-sm" id="emChamberStampBtn" title="Custom Chamber Stamp saved in localStorage">🏛 Chamber Stamp</button>
+                <div id="emChamberPopover" class="origin-popover hidden" role="dialog" aria-label="Custom Chamber Stamp Presets">
+                  <div class="ux-pop-title">Chamber Stamp / Watermark (Local)</div>
+                  <label class="field-hint" for="emChEnrol">Enrolment No.</label>
+                  <input id="emChEnrol" class="text-input text-sm" type="text" placeholder="e.g., D/1234/2020" />
+                  <label class="field-hint" for="emChAddr" style="margin-top:6px;display:block;">Chamber Address</label>
+                  <input id="emChAddr" class="text-input text-sm" type="text" placeholder="e.g., Chamber 210, Karkardooma Courts" />
+                  <label class="field-hint" for="emChText" style="margin-top:6px;display:block;">Stamp Text</label>
+                  <input id="emChText" class="text-input text-sm" type="text" placeholder="TRUE COPY / SELF-ATTESTED" />
+                  <label class="ux-pop-check"><input id="emChEnable" type="checkbox" /> <span>Apply on exported local PDFs</span></label>
+                  <div class="ux-pop-actions">
+                    <button type="button" class="btn btn-secondary btn-xs" id="emChClose">Close</button>
+                    <button type="button" class="btn btn-primary btn-xs" id="emChSave">Save Preset</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="emLocalCleanBar" class="em-clean-bar hidden" aria-live="polite">
+            <span id="emLocalCleanMsg"></span>
+            <button type="button" class="btn btn-secondary btn-xs" id="emRemoveAllFlaggedBtn">Remove All</button>
+          </div>
+
           <div class="em-quick-bundle-bar">
             <label class="field-hint" for="emQuickBundleSelect"><strong>Quick Bundle Check:</strong></label>
             <select id="emQuickBundleSelect" class="select-input select-sm" style="width:auto;min-width:190px;">
@@ -759,17 +913,42 @@
           <div id="emDlProgressWrap" class="em-dl-progress-wrap hidden" role="status" aria-live="polite">
             <div class="em-dl-progress-meta">
               <span id="emDlProgressLabel">Downloading…</span>
-              <span id="emDlProgressStats">0%</span>
+              <div class="em-prog-right">
+                <span id="emDlProgressStats">0%</span>
+                <button type="button" class="btn btn-ghost btn-xs em-cancel-btn" id="emCancelProcBtn" aria-label="Cancel upload or processing">Cancel (×)</button>
+              </div>
             </div>
             <div class="em-dl-progress-track">
               <div id="emDlProgressFill" class="em-dl-progress-fill"></div>
             </div>
           </div>
 
+          <div id="emSummaryCard" class="em-summary-card hidden" aria-live="polite">
+            <div class="em-summary-head">
+              <strong>✓ Processing Complete</strong>
+              <span class="ek-size-badge ok" id="emSumFileBadge">PDF Ready</span>
+            </div>
+            <div class="em-summary-metrics">
+              <div class="em-sum-stat"><span class="em-sum-num" id="emSumPages">0</span><span class="em-sum-lbl">Pages Merged</span></div>
+              <div class="em-sum-stat"><span class="em-sum-num" id="emSumSaved">0%</span><span class="em-sum-lbl">Size Reduced</span></div>
+              <div class="em-sum-stat"><span class="em-sum-num" id="emSumBms">0</span><span class="em-sum-lbl">Bookmarks Synced</span></div>
+            </div>
+            <div class="em-summary-foot">
+              <span id="emSumFilename" class="field-hint"></span>
+              <a class="footer-link" href="mailto:premkumarmishra.legal@gmail.com?subject=eMunshi%20Feedback">Spot a bug? Send quick email feedback →</a>
+            </div>
+          </div>
+
           <div id="emCompliancePanel" class="em-preflight-panel hidden" aria-live="polite">
             <div class="em-preflight-head">
-              <strong>Filing Ready Check (e-Filing 3.0)</strong>
-              <span class="ek-size-badge ok" id="emComplianceBadge">Checked</span>
+              <div class="em-pf-title-group">
+                <strong>Filing Ready Check (e-Filing 3.0)</strong>
+                <span class="em-score-pill" id="emReadinessScore">—/100</span>
+              </div>
+              <div class="em-pf-head-right">
+                <button type="button" class="btn btn-secondary btn-xs" id="emCopyIndexTextBtn">Copy Index as Text</button>
+                <span class="ek-size-badge ok" id="emComplianceBadge">Checked</span>
+              </div>
             </div>
             <div id="emComplianceList" class="em-preflight-list"></div>
           </div>
@@ -1017,8 +1196,23 @@
     window.addEventListener("emunshi:langchange", applyInstantLanguage);
 
     function currentMaxMb() {
+      const sliderVal = $("emCompTargetSlider") ? Number($("emCompTargetSlider").value) : 0;
+      if (sliderVal >= 5 && sliderVal <= 25) return sliderVal;
       const pid = ($("emPresetSelect") && $("emPresetSelect").value) || "district";
       return (PRESETS[pid] && PRESETS[pid].maxMb) || 20;
+    }
+
+    function applyCourtPresetConfig(pid) {
+      const p = PRESETS[pid] || PRESETS.district;
+      if ($("emPresetSelect")) $("emPresetSelect").value = pid;
+      if ($("emCompTargetSlider")) $("emCompTargetSlider").value = String(p.maxMb);
+      if ($("emCompTargetVal")) $("emCompTargetVal").textContent = `${p.maxMb} MB`;
+      if ($("emAnnexPrefix") && p.prefix) $("emAnnexPrefix").value = p.prefix;
+      if ($("emOptBookmarks")) $("emOptBookmarks").checked = true;
+      if ($("emPresetMeta")) {
+        $("emPresetMeta").textContent = `Margins: ${p.margins} · Compression: ${p.compLevel} · Bookmarks: ${p.bmRule}`;
+      }
+      updateSizePill();
     }
 
     function updateSizePill() {
@@ -1154,7 +1348,13 @@
         rows.push(`<div class="em-pf-row ok"><span>✓ No missing enclosures flagged from pleading references.</span></div>`);
       }
 
-      listEl.innerHTML = rows.join("");
+      listEl.innerHTML = rows.map((r, i) => r.replace('class="em-pf-row ', `style="animation-delay:${Math.min(600, i * 70)}ms;" class="em-pf-row em-pf-stagger `)).join("");
+      const score = Math.max(25, Math.min(100, 100 - warnCount * 12));
+      const scoreEl = $("emReadinessScore");
+      if (scoreEl) {
+        scoreEl.textContent = `${score}/100 — ${score >= 85 ? "Ready for e-Filing 3.0" : "Review checks"}`;
+        scoreEl.className = `em-score-pill ${score >= 85 ? "ok" : "warn"}`;
+      }
       if (badgeEl) {
         badgeEl.textContent = warnCount === 0 ? "Ready to File ✓" : `${warnCount} Check(s) to Review`;
         badgeEl.className = `ek-size-badge ${warnCount === 0 ? "ok" : "warn"}`;
@@ -1435,8 +1635,8 @@
           if (!$("emPreviewWrap").classList.contains("hidden")) { syncPagesFromFiles(); renderPageGrid(); }
         });
         row.querySelector('[data-act="del"]').addEventListener("click", () => {
+          pushUndoSnapshot(`Removed ${f.name}`);
           const [removed] = filesList.splice(idx, 1);
-          releaseFileResources(removed);
           pagesDirty = true;
           resumeState = null;
           if (!filesList.length) {
@@ -1453,6 +1653,9 @@
             renderPageGrid();
           }
           renderFileList();
+          if (window.eMunshiToast) {
+            window.eMunshiToast("File removed — Undo", { type: "info", durationMs: 5000, actionLabel: "Undo", onAction: performUndo });
+          }
         });
         list.appendChild(row);
       });
@@ -1903,15 +2106,19 @@
 
       pagesList.forEach((p, idx) => {
         const card = document.createElement("div");
-        card.className = `em-page-card${p.splitAnnexure ? " em-annex-split-start" : ""}`;
+        const isSel = selectedPageUid === p.uid;
+        card.className = `em-page-card${p.splitAnnexure ? " em-annex-split-start" : ""}${isSel ? " em-selected" : ""}${p.flagBlank ? " em-flag-blank" : ""}${p.flagDup ? " em-flag-dup" : ""}`;
         card.draggable = true;
         card.dataset.idx = String(idx);
         card.dataset.uid = p.uid;
+        card.tabIndex = 0;
 
         const bmHtml = p.bookmark && p.bookmark.trim()
           ? `<div class="em-bm-tag" title="${escHtml(p.bookmark)}">🔖 ${escHtml(p.bookmark)}</div>`
           : `<div class="em-page-sub" title="${escHtml(p.file.name)} (p.${p.pageIndexInFile + 1})">${escHtml(p.file.name)} (p.${p.pageIndexInFile + 1})</div>`;
         const extraChips = [];
+        if (p.flagBlank) extraChips.push(`<span class="em-mini-chip warn">BLANK</span>`);
+        if (p.flagDup) extraChips.push(`<span class="em-mini-chip warn">DUP</span>`);
         if (p.annexure) extraChips.push(`<span class="em-mini-chip annex">${escHtml(p.annexure)}</span>`);
         if (p.redactions && p.redactions.length) extraChips.push(`<span class="em-mini-chip">${p.redactions.length} RED</span>`);
 
@@ -1941,7 +2148,13 @@
           <button class="em-split-btn" type="button" data-act="split-annex" title="Split this page into a new standalone Annexure">✂ Split into New Annexure</button>
         `;
 
-        card.addEventListener("dragstart", (e) => { dragFromIdx = idx; card.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; });
+        card.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          selectedPageUid = p.uid;
+          grid.querySelectorAll(".em-page-card.em-selected").forEach((c) => c.classList.remove("em-selected"));
+          card.classList.add("em-selected");
+        });
+        card.addEventListener("dragstart", (e) => { dragFromIdx = idx; selectedPageUid = p.uid; card.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; });
         card.addEventListener("dragend", () => { card.classList.remove("dragging"); grid.querySelectorAll(".em-page-card").forEach((c) => c.classList.remove("drag-over")); });
         card.addEventListener("dragover", (e) => { e.preventDefault(); card.classList.add("drag-over"); });
         card.addEventListener("dragleave", () => card.classList.remove("drag-over"));
@@ -1949,18 +2162,28 @@
           e.preventDefault();
           card.classList.remove("drag-over");
           if (dragFromIdx === null || dragFromIdx === idx) return;
+          pushUndoSnapshot("Reordered pages");
           const [moved] = pagesList.splice(dragFromIdx, 1);
           pagesList.splice(idx, 0, moved);
+          selectedPageUid = moved.uid;
           dragFromIdx = null;
           renderPageGrid();
         });
-        card.querySelector('[data-act="left"]').addEventListener("click", () => { if (idx === 0) return; [pagesList[idx - 1], pagesList[idx]] = [pagesList[idx], pagesList[idx - 1]]; renderPageGrid(); });
-        card.querySelector('[data-act="right"]').addEventListener("click", () => { if (idx >= pagesList.length - 1) return; [pagesList[idx + 1], pagesList[idx]] = [pagesList[idx], pagesList[idx + 1]]; renderPageGrid(); });
-        card.querySelector('[data-act="rot"]').addEventListener("click", () => { p.rotation = (p.rotation + 90) % 360; updatePageCardVisuals(p); });
+        card.querySelector('[data-act="left"]').addEventListener("click", () => { if (idx === 0) return; pushUndoSnapshot("Reordered page"); [pagesList[idx - 1], pagesList[idx]] = [pagesList[idx], pagesList[idx - 1]]; selectedPageUid = p.uid; renderPageGrid(); });
+        card.querySelector('[data-act="right"]').addEventListener("click", () => { if (idx >= pagesList.length - 1) return; pushUndoSnapshot("Reordered page"); [pagesList[idx + 1], pagesList[idx]] = [pagesList[idx], pagesList[idx + 1]]; selectedPageUid = p.uid; renderPageGrid(); });
+        card.querySelector('[data-act="rot"]').addEventListener("click", () => { pushUndoSnapshot("Rotated page"); p.rotation = (p.rotation + 90) % 360; selectedPageUid = p.uid; updatePageCardVisuals(p); });
         card.querySelector('[data-act="tilt-left"]').addEventListener("click", () => { p.deskewAngle = Math.max(-15, Math.round((p.deskewAngle - 1) * 10) / 10); if (!p.file.pageDeskew) p.file.pageDeskew = {}; p.file.pageDeskew[p.pageIndexInFile] = p.deskewAngle; updatePageCardVisuals(p); });
         card.querySelector('[data-act="tilt-right"]').addEventListener("click", () => { p.deskewAngle = Math.min(15, Math.round((p.deskewAngle + 1) * 10) / 10); if (!p.file.pageDeskew) p.file.pageDeskew = {}; p.file.pageDeskew[p.pageIndexInFile] = p.deskewAngle; updatePageCardVisuals(p); });
         card.querySelector(".em-angle-badge").addEventListener("click", () => { p.deskewAngle = 0; if (!p.file.pageDeskew) p.file.pageDeskew = {}; p.file.pageDeskew[p.pageIndexInFile] = 0; updatePageCardVisuals(p); });
-        card.querySelector('[data-act="del"]').addEventListener("click", () => { pagesList.splice(idx, 1); renderPageGrid(); });
+        card.querySelector('[data-act="del"]').addEventListener("click", () => {
+          pushUndoSnapshot(`Removed Page ${idx + 1}`);
+          pagesList.splice(idx, 1);
+          selectedPageUid = pagesList[Math.min(idx, pagesList.length - 1)] ? pagesList[Math.min(idx, pagesList.length - 1)].uid : null;
+          renderPageGrid();
+          if (window.eMunshiToast) {
+            window.eMunshiToast("Page removed — Undo", { type: "info", durationMs: 5000, actionLabel: "Undo", onAction: performUndo });
+          }
+        });
         card.querySelector('[data-act="bm"]').addEventListener("click", () => openBmModal(p.uid));
         card.querySelector('[data-act="redact"]').addEventListener("click", () => openRedactModal(p.uid));
         card.querySelector('[data-act="split-annex"]').addEventListener("click", () => {
@@ -2534,18 +2757,23 @@
     }
 
     async function fetchSorterWithTimeout(url, options) {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        throw new Error("You are offline. Uncheck Auto-Sort to merge PDFs locally in your browser without internet.");
+      }
       const controller = new AbortController();
+      activeFetchController = controller;
       const timer = setTimeout(() => controller.abort(), SMART_API_TIMEOUT_MS);
       try {
         const res = await fetch(url, { ...options, signal: controller.signal });
         return res;
       } catch (err) {
         if (err && err.name === "AbortError") {
-          throw new Error("Auto-Sort server timed out while waking up. Please click Download again or uncheck Auto-Sort for plain local merge.");
+          throw new Error(exportCancelled ? "Cancelled by user." : "Auto-Sort server timed out while waking up. Please click Download again or uncheck Auto-Sort for plain local merge.");
         }
         throw new Error("Could not reach the Auto-Sort server. Please retry in a moment or uncheck Auto-Sort for plain local merge.");
       } finally {
         clearTimeout(timer);
+        if (activeFetchController === controller) activeFetchController = null;
       }
     }
 
@@ -2651,14 +2879,18 @@
         buttons.forEach(({ el }) => {
           el.disabled = true;
           el.setAttribute("aria-busy", "true");
-          el.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>${escHtml(btnText || "Processing…")}</span>`;
+          el.classList.add("em-btn-progress");
+          if (!el.style.getPropertyValue("--prog")) el.style.setProperty("--prog", "18%");
+          el.innerHTML = `<span class="em-btn-prog-label"><span class="spinner" aria-hidden="true"></span> ${escHtml(btnText || "Processing…")}</span>`;
         });
         setDownloadHint(hintMsg || "Reading & classifying documents…", "", true);
       } else if (mode === "done") {
         buttons.forEach(({ el }) => {
           el.disabled = false;
           el.removeAttribute("aria-busy");
-          el.textContent = "Download started ✓";
+          el.classList.add("em-btn-progress", "is-done");
+          el.style.setProperty("--prog", "100%");
+          el.innerHTML = `<span class="em-btn-prog-label">Done ✓</span>`;
         });
         setDownloadHint(hintMsg || "Download started ✓", "ok", false);
         dlResetTimer = setTimeout(() => {
@@ -2668,6 +2900,8 @@
         buttons.forEach(({ el, idle }) => {
           el.disabled = filesList.length === 0;
           el.removeAttribute("aria-busy");
+          el.classList.remove("em-btn-progress", "is-done");
+          el.style.removeProperty("--prog");
           el.textContent = idle;
         });
         setDownloadHint(hintMsg || "Could not build PDF.", "err", false);
@@ -2675,6 +2909,8 @@
         buttons.forEach(({ el, idle }) => {
           el.disabled = filesList.length === 0;
           el.removeAttribute("aria-busy");
+          el.classList.remove("em-btn-progress", "is-done");
+          el.style.removeProperty("--prog");
           el.textContent = idle;
         });
         setDownloadHint("", "", false);
@@ -2720,7 +2956,15 @@
         const dl2 = $("emDownloadBtn2");
         if (pct < 100) {
           [dl1, dl2].filter(Boolean).forEach((el) => {
-            el.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>Downloading ${pct}%…</span>`;
+            el.classList.add("em-btn-progress");
+            el.style.setProperty("--prog", `${pct}%`);
+            el.innerHTML = `<span class="em-btn-prog-label">Processing ${pct}%…</span>`;
+          });
+        } else {
+          [dl1, dl2].filter(Boolean).forEach((el) => {
+            el.classList.add("em-btn-progress");
+            el.style.setProperty("--prog", "100%");
+            el.innerHTML = `<span class="em-btn-prog-label">Done ✓</span>`;
           });
         }
       } else {
@@ -2944,11 +3188,36 @@
       if (rep) rep.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
 
+    function buildSmartLocalFilename(items) {
+      const hdr = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || "";
+      const titleSrc = (lastFilingMeta && lastFilingMeta.case_title) || hdr || ((items[0] && items[0].bookmark) || "");
+      const clean = String(titleSrc || "")
+        .replace(/\b(?:v\/s|versus|vs\.?)\b/gi, "_vs_")
+        .replace(/[^A-Za-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 48);
+      return clean ? `${clean}_FilingBundle_eMunshi.pdf` : "Court_FilingBundle_eMunshi.pdf";
+    }
+
+    function showProcessingSummary({ pages, origBytes, outBytes, bookmarks, filename }) {
+      const card = $("emSummaryCard");
+      if (!card) return;
+      const pctReduced = origBytes > 0 && outBytes < origBytes ? Math.round(((origBytes - outBytes) / origBytes) * 100) : 0;
+      if ($("emSumPages")) $("emSumPages").textContent = String(pages || 0);
+      if ($("emSumSaved")) $("emSumSaved").textContent = `${pctReduced}%`;
+      if ($("emSumBms")) $("emSumBms").textContent = String(bookmarks || 0);
+      if ($("emSumFilename")) $("emSumFilename").textContent = `${filename} · ${formatSize(outBytes)}`;
+      if ($("emSumFileBadge")) $("emSumFileBadge").textContent = "Done ✓";
+      card.classList.remove("hidden");
+    }
+
     async function exportFinalPdf() {
       if (!filesList.length || isExporting) return;
       isExporting = true;
+      exportCancelled = false;
       let succeeded = false;
       let failedMsg = "";
+      const origTotalBytes = filesList.reduce((s, f) => s + (f.size || 0), 0);
 
       try {
         if ($("emOptAutoSort") && $("emOptAutoSort").checked) {
@@ -2958,7 +3227,7 @@
         }
 
         if ($("emSortReport")) $("emSortReport").classList.add("hidden");
-        setDownloadBtnState("busy", "Assembling court-ready PDF locally in your browser…", "Building PDF…");
+        setDownloadBtnState("busy", "Assembling court-ready PDF locally in your browser…", "Processing 15%…");
         setStatus("Assembling court-ready PDF locally in your browser…", "info");
         if (!pagesList.length || pagesDirty) syncPagesFromFiles();
         if (!pagesList.length) {
@@ -2966,33 +3235,39 @@
           setStatus(failedMsg, "err");
           return;
         }
+        if (exportCancelled) return;
 
-        // Embed custom bookmarks directly onto corresponding pages before export
+        // Embed custom bookmarks & Chamber Stamp directly onto corresponding pages before export
         const exportItems = pagesList.map((p) => ({ ...p }));
         customBookmarks.forEach((cb) => {
           const idx = Math.max(0, Math.min(exportItems.length - 1, (Number(cb.pageNum) || 1) - 1));
           if (cb.title && cb.title.trim() && !exportItems[idx].bookmark) exportItems[idx].bookmark = cb.title.trim();
         });
         if ($("emOptStampAnnex") && $("emOptStampAnnex").checked) {
-          const pfx = ($("emAnnexPrefix") && $("emAnnexPrefix").value === "R") ? "R" : "P";
+          const pfx = ($("emAnnexPrefix") && $("emAnnexPrefix").value === "R") ? "R" : (($("emAnnexPrefix") && $("emAnnexPrefix").value === "C") ? "C" : "P");
           let seq = 0;
           const seenF = new Set();
           exportItems.forEach((it) => {
             if (seenF.has(it.file.id)) return;
             seenF.add(it.file.id);
             const tl = `${it.bookmark || ""} ${it.file.name || ""}`.toLowerCase();
-            if (/\b(index|urgency|urgent application|memo of parties|court fee|list of dates|synopsis|plaint|petition|complaint|appeal|application|affidavit|verification|vakalat|process fee)\b/.test(tl)) return;
+            if (isCorePleadingTitle(tl)) return;
             seq++;
             it.annexure = `ANNEXURE ${pfx}-${seq}`;
           });
         }
+        const chamber = window.eMunshiChamber ? window.eMunshiChamber.get() : null;
+        const chamberHeader = chamber && chamber.enabled
+          ? [chamber.stampText, chamber.enrolmentNo ? `Enrol: ${chamber.enrolmentNo}` : "", chamber.chamberAddress].filter(Boolean).join(" | ").slice(0, 120)
+          : "";
 
         const maxBytes = currentMaxMb() * 1024 * 1024;
         const wantIndex = $("emOptIndex").checked;
         const skipIdxNum = $("emOptSkipIndex").checked;
         const wantBm = $("emOptBookmarks").checked;
         const wantCompress = Boolean($("emOptCompress") && $("emOptCompress").checked);
-        const caseHeader = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || "";
+        const wantSmartSplit = Boolean($("emOptSmartSplit") && $("emOptSmartSplit").checked);
+        const caseHeader = ($("emCaseHeader") && $("emCaseHeader").value.trim()) || chamberHeader;
         const baseOpts = {
           caseHeader,
           stampTrueCopy: Boolean($("emOptTrueCopy") && $("emOptTrueCopy").checked),
@@ -3002,48 +3277,77 @@
           indexPlace: ($("emIndexPlace") && $("emIndexPlace").value.trim()) || "Delhi",
         };
 
+        updateDownloadProgress(1, 3, "Building PDF…", 35);
         let full = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, baseOpts);
+        if (exportCancelled) return;
         let compressedNote = "";
         if (wantCompress && full.bytes.length > maxBytes) {
-          setDownloadBtnState("busy", `Compressing heavy scans to fit ${currentMaxMb()} MB limit…`, "Compressing…");
-          const pass1 = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, { caseHeader, compress: { maxDim: 1400, quality: 0.65, grayscale: false } });
+          setDownloadBtnState("busy", `Compressing heavy scans to fit ${currentMaxMb()} MB limit…`, "Processing 65%…");
+          updateDownloadProgress(2, 3, "Compressing…", 65);
+          const pass1 = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, { ...baseOpts, compress: { maxDim: 1400, quality: 0.65, grayscale: false } });
           if (pass1.bytes.length < full.bytes.length) full = pass1;
           if (full.bytes.length > maxBytes) {
-            const pass2 = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, { caseHeader, compress: { maxDim: 1150, quality: 0.50, grayscale: true } });
+            const pass2 = await buildSubsetPdfBytes(exportItems, wantIndex, 1, 0, wantBm, skipIdxNum, { ...baseOpts, compress: { maxDim: 1150, quality: 0.50, grayscale: true } });
             if (pass2.bytes.length < full.bytes.length) full = pass2;
           }
           compressedNote = ` · Compressed to ${formatSize(full.bytes.length)}`;
         }
+        if (exportCancelled) return;
+        updateDownloadProgress(full.bytes.length, full.bytes.length, "", 100);
         const ocrNotice = ($("emOptOcr") && $("emOptOcr").checked) ? " · OCR requires server Auto-Sort mode" : "";
+        const smartName = buildSmartLocalFilename(exportItems);
         if (full.bytes.length <= maxBytes || exportItems.length <= 1) {
-          downloadBytes(full.bytes, "court_ready_filing.pdf");
-          setDownloadBtnState("done", "Download started ✓");
-          setStatus(`Downloaded court_ready_filing.pdf (${formatSize(full.bytes.length)} · ${full.pageCount} pages · ${full.bookmarkCount} bookmarks${compressedNote}${ocrNotice}). Processed locally.`, "ok");
+          downloadBytes(full.bytes, smartName);
+          showProcessingSummary({ pages: full.pageCount, origBytes: origTotalBytes, outBytes: full.bytes.length, bookmarks: full.bookmarkCount, filename: smartName });
+          setDownloadBtnState("done", "Done ✓");
+          setStatus(`Downloaded ${smartName} (${formatSize(full.bytes.length)} · ${full.pageCount} pages · ${full.bookmarkCount} bookmarks${compressedNote}${ocrNotice}). Processed locally.`, "ok");
           succeeded = true;
           return;
         }
 
-        // Auto-Split into Court Volumes <= maxMb
-        const avgPerPage = full.bytes.length / exportItems.length;
-        const pagesPerVol = Math.max(1, Math.floor((maxBytes * 0.9) / Math.max(1, avgPerPage)));
-        let vol = 1, start = 0;
-        while (start < exportItems.length) {
-          const end = Math.min(exportItems.length, start + pagesPerVol);
-          const part = await buildSubsetPdfBytes(
-            exportItems.slice(start, end),
-            wantIndex && vol === 1,
-            start + 1,
-            exportItems.length,
-            wantBm,
-            skipIdxNum,
-            wantCompress ? { caseHeader, compress: { maxDim: 1400, quality: 0.65, grayscale: false } } : baseOpts
-          );
-          downloadBytes(part.bytes, `Volume_${vol}.pdf`);
-          start = end;
-          vol++;
+        // Auto-Split by Size — annexure-aware (never breaks an annexure/file mid-way when possible!)
+        const chunks = [];
+        if (wantSmartSplit) {
+          const avgPerPage = full.bytes.length / exportItems.length;
+          const maxPages = Math.max(1, Math.floor((maxBytes * 0.9) / Math.max(1, avgPerPage)));
+          let cur = [];
+          let i = 0;
+          while (i < exportItems.length) {
+            const fId = exportItems[i].file.id;
+            const grp = [];
+            while (i < exportItems.length && exportItems[i].file.id === fId && !exportItems[i].splitAnnexure) {
+              grp.push(exportItems[i++]);
+            }
+            if (!grp.length) grp.push(exportItems[i++]);
+            if (cur.length > 0 && cur.length + grp.length > maxPages) {
+              chunks.push(cur);
+              cur = [];
+            }
+            cur.push(...grp);
+          }
+          if (cur.length) chunks.push(cur);
+        } else {
+          const avgPerPage = full.bytes.length / exportItems.length;
+          const pagesPerVol = Math.max(1, Math.floor((maxBytes * 0.9) / Math.max(1, avgPerPage)));
+          for (let start = 0; start < exportItems.length; start += pagesPerVol) {
+            chunks.push(exportItems.slice(start, Math.min(exportItems.length, start + pagesPerVol)));
+          }
         }
-        setDownloadBtnState("done", "Download started ✓");
-        setStatus(`Bundle exceeded ${currentMaxMb()} MB — split cleanly into ${vol - 1} volume PDF(s) (Volume_1.pdf … Volume_${vol - 1}.pdf)${ocrNotice}.`, "ok");
+        let cursor = 0;
+        let totalVolBytes = 0;
+        for (let v = 0; v < chunks.length; v++) {
+          const ch = chunks[v];
+          const part = await buildSubsetPdfBytes(
+            ch, wantIndex && v === 0, cursor + 1, exportItems.length, wantBm, skipIdxNum,
+            wantCompress ? { ...baseOpts, compress: { maxDim: 1400, quality: 0.65, grayscale: false } } : baseOpts
+          );
+          totalVolBytes += part.bytes.length;
+          downloadBytes(part.bytes, smartName.replace(/\.pdf$/i, `_Vol${v + 1}.pdf`));
+          cursor += ch.length;
+        }
+        showProcessingSummary({ pages: exportItems.length, origBytes: origTotalBytes, outBytes: totalVolBytes, bookmarks: full.bookmarkCount, filename: `${chunks.length} volumes` });
+        setDownloadBtnState("done", "Done ✓");
+        setStatus(`Bundle exceeded ${currentMaxMb()} MB — split cleanly into ${chunks.length} volume PDF(s)${wantSmartSplit ? " (annexures kept intact)" : ""}${ocrNotice}.`, "ok");
         succeeded = true;
       } catch (err) {
         console.error(err);
@@ -3052,16 +3356,243 @@
         setStatus("Could not build PDF: " + failedMsg, "err");
       } finally {
         isExporting = false;
-        if (!succeeded && failedMsg) {
-          setDownloadBtnState("error", failedMsg);
-        } else if (!succeeded) {
-          setDownloadBtnState("idle", "");
-        }
+        if (!succeeded && failedMsg) setDownloadBtnState("error", failedMsg);
+        else if (!succeeded) setDownloadBtnState("idle", "");
       }
     }
 
     $("emDownloadBtn").addEventListener("click", exportFinalPdf);
     $("emDownloadBtn2").addEventListener("click", exportFinalPdf);
+    if ($("emEmptyCtaBtn")) $("emEmptyCtaBtn").addEventListener("click", () => fileInput.click());
+    if ($("emCancelProcBtn")) $("emCancelProcBtn").addEventListener("click", cancelActiveOperation);
+    if ($("emCancelScanBtn")) $("emCancelScanBtn").addEventListener("click", cancelActiveOperation);
+    if ($("emPresetSelect")) $("emPresetSelect").addEventListener("change", () => applyCourtPresetConfig($("emPresetSelect").value));
+    if ($("emCompTargetSlider")) $("emCompTargetSlider").addEventListener("input", () => {
+      if ($("emCompTargetVal")) $("emCompTargetVal").textContent = `${$("emCompTargetSlider").value} MB`;
+      updateSizePill();
+    });
+    if ($("emFit20Btn")) $("emFit20Btn").addEventListener("click", () => {
+      if ($("emCompTargetSlider")) $("emCompTargetSlider").value = "20";
+      if ($("emCompTargetVal")) $("emCompTargetVal").textContent = "20 MB";
+      if ($("emOptCompress")) $("emOptCompress").checked = true;
+      updateSizePill();
+    });
+    if ($("emFit10Btn")) $("emFit10Btn").addEventListener("click", () => {
+      if ($("emCompTargetSlider")) $("emCompTargetSlider").value = "10";
+      if ($("emCompTargetVal")) $("emCompTargetVal").textContent = "10 MB";
+      if ($("emOptCompress")) $("emOptCompress").checked = true;
+      updateSizePill();
+    });
+    if ($("emFixAllRotBtn")) $("emFixAllRotBtn").addEventListener("click", async () => {
+      if (!filesList.length) { setStatus("Upload PDFs/scans first to fix rotations.", "info"); return; }
+      if (!pagesList.length || pagesDirty) syncPagesFromFiles();
+      pushUndoSnapshot("Fix All Rotations");
+      let fixed = 0;
+      for (const p of pagesList) {
+        if (p.file.isPdf && p.file.pdfDoc) {
+          try {
+            const pg = await p.file.pdfDoc.getPage(p.pageIndexInFile + 1);
+            const vp = pg.getViewport({ scale: 1 });
+            if (vp.width > vp.height * 1.18) { p.rotation = (p.rotation + 90) % 360; fixed++; }
+          } catch (_) {}
+        }
+        if (Math.abs(p.deskewAngle || 0) >= 0.5) fixed++;
+      }
+      if ($("emOptDeskew")) $("emOptDeskew").checked = true;
+      $("emPreviewWrap").classList.remove("hidden");
+      renderPageGrid();
+      setStatus(fixed ? `Fixed orientation on ${fixed} page(s) (with Undo available).` : "All pages already look consistently oriented.", "ok");
+    });
+    if ($("emCleanDupBlankBtn")) $("emCleanDupBlankBtn").addEventListener("click", async () => {
+      if (!filesList.length) { setStatus("Upload files first to scan for blanks & duplicates.", "info"); return; }
+      if (!pagesList.length || pagesDirty) syncPagesFromFiles();
+      const seen = new Set();
+      let blankCnt = 0, dupCnt = 0;
+      for (const p of pagesList) {
+        p.flagBlank = false;
+        p.flagDup = false;
+        const key = `${p.file.size}:${p.file.pageCount}:${p.pageIndexInFile}`;
+        if (p.file.isPdf && p.file.pdfDoc) {
+          try {
+            const pg = await p.file.pdfDoc.getPage(p.pageIndexInFile + 1);
+            const tc = await pg.getTextContent();
+            const txt = tc.items.map((it) => it.str).join("").replace(/\s+/g, " ").trim().toLowerCase();
+            if (txt.length >= 25) {
+              if (seen.has(txt)) { p.flagDup = true; dupCnt++; }
+              else seen.add(txt);
+            } else {
+              const vp = pg.getViewport({ scale: 0.25 });
+              const c = document.createElement("canvas");
+              c.width = Math.max(8, Math.round(vp.width));
+              c.height = Math.max(8, Math.round(vp.height));
+              const ctx = c.getContext("2d", { willReadFrequently: true });
+              ctx.fillStyle = "#FFFFFF"; ctx.fillRect(0, 0, c.width, c.height);
+              await pg.render({ canvasContext: ctx, viewport: vp }).promise;
+              const d = ctx.getImageData(0, 0, c.width, c.height).data;
+              let dark = 0;
+              for (let i = 0; i < d.length; i += 4) if (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2] < 180) dark++;
+              if (dark / (c.width * c.height) < 0.002) { p.flagBlank = true; blankCnt++; }
+            }
+          } catch (_) {}
+        } else if (seen.has(key)) { p.flagDup = true; dupCnt++; }
+        else seen.add(key);
+      }
+      $("emPreviewWrap").classList.remove("hidden");
+      renderPageGrid();
+      const bar = $("emLocalCleanBar");
+      const msg = $("emLocalCleanMsg");
+      if (bar && msg) {
+        if (blankCnt + dupCnt > 0) {
+          msg.textContent = `Found ${blankCnt} blank and ${dupCnt} duplicate page(s) highlighted in Preview.`;
+          bar.classList.remove("hidden");
+        } else {
+          bar.classList.add("hidden");
+          setStatus("Clean bundle — zero blank or duplicate pages detected ✓", "ok");
+        }
+      }
+    });
+    if ($("emRemoveAllFlaggedBtn")) $("emRemoveAllFlaggedBtn").addEventListener("click", () => {
+      const flagged = pagesList.filter((p) => p.flagBlank || p.flagDup).length;
+      if (!flagged) return;
+      pushUndoSnapshot(`Removed ${flagged} blank/dup page(s)`);
+      pagesList = pagesList.filter((p) => !p.flagBlank && !p.flagDup);
+      if ($("emLocalCleanBar")) $("emLocalCleanBar").classList.add("hidden");
+      renderPageGrid();
+      if (window.eMunshiToast) {
+        window.eMunshiToast(`Removed ${flagged} blank/duplicate page(s) — Undo`, { type: "ok", durationMs: 5000, actionLabel: "Undo", onAction: performUndo });
+      }
+    });
+    if ($("emCopyIndexTextBtn")) $("emCopyIndexTextBtn").addEventListener("click", () => {
+      const bms = getActiveBookmarks();
+      if (!bms.length) { setStatus("No bookmarks/Index entries to copy yet.", "info"); return; }
+      const lines = ["INDEX", "S.No. | Particulars | Page No."];
+      bms.forEach((b, i) => lines.push(`${i + 1}. | ${b.title} | ${b.pageIndex + 1}`));
+      copyTextWithFeedback(lines.join("\n"), $("emCopyIndexTextBtn"));
+    });
+    if ($("emCompareBtn")) $("emCompareBtn").addEventListener("click", async () => {
+      if (!filesList.length) { setStatus("Upload a PDF or scan first to compare Before/After.", "info"); return; }
+      if (!pagesList.length || pagesDirty) syncPagesFromFiles();
+      const target = pagesList.find((p) => p.uid === selectedPageUid) || pagesList[0];
+      if (!target || !window.eMunshiOpenCompare) return;
+      let beforeCanvas = null;
+      if (target.file.isPdf && target.file.pdfDoc) {
+        const pg = await target.file.pdfDoc.getPage(target.pageIndexInFile + 1);
+        const vp = pg.getViewport({ scale: 1.0 });
+        beforeCanvas = document.createElement("canvas");
+        beforeCanvas.width = Math.round(vp.width); beforeCanvas.height = Math.round(vp.height);
+        const ctx = beforeCanvas.getContext("2d", { alpha: false });
+        ctx.fillStyle = "#FFFFFF"; ctx.fillRect(0, 0, beforeCanvas.width, beforeCanvas.height);
+        await pg.render({ canvasContext: ctx, viewport: vp }).promise;
+      } else {
+        const url = URL.createObjectURL(new Blob([target.file.bytes], { type: "image/jpeg" }));
+        try {
+          const im = await loadImageElement(url);
+          beforeCanvas = renderProcessedCanvas(im, im.naturalWidth, im.naturalHeight, 0, null, 900);
+        } finally { URL.revokeObjectURL(url); }
+      }
+      const afterCanvas = renderProcessedCanvas(beforeCanvas, beforeCanvas.width, beforeCanvas.height, target.rotation + target.deskewAngle, target.redactions, 900);
+      const q = ($("emOptCompress") && $("emOptCompress").checked) ? 0.52 : 0.90;
+      window.eMunshiOpenCompare(beforeCanvas.toDataURL("image/jpeg", 0.94), afterCanvas.toDataURL("image/jpeg", q), `Original vs Deskew (${formatAngle(target.deskewAngle)}) / Compression (q=${Math.round(q * 100)}%)`);
+    });
+    // Origin-aware Chamber Stamp Popover (localStorage)
+    const chBtn = $("emChamberStampBtn");
+    const chPop = $("emChamberPopover");
+    if (chBtn && chPop) {
+      chBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const cur = window.eMunshiChamber ? window.eMunshiChamber.get() : {};
+        if ($("emChEnrol")) $("emChEnrol").value = cur.enrolmentNo || "";
+        if ($("emChAddr")) $("emChAddr").value = cur.chamberAddress || "";
+        if ($("emChText")) $("emChText").value = cur.stampText || "TRUE COPY / SELF-ATTESTED";
+        if ($("emChEnable")) $("emChEnable").checked = Boolean(cur.enabled);
+        chPop.style.transformOrigin = "top right";
+        chPop.classList.toggle("hidden");
+      });
+      if ($("emChClose")) $("emChClose").addEventListener("click", () => chPop.classList.add("hidden"));
+      if ($("emChSave")) $("emChSave").addEventListener("click", () => {
+        if (window.eMunshiChamber) {
+          window.eMunshiChamber.save({
+            enabled: Boolean($("emChEnable") && $("emChEnable").checked),
+            enrolmentNo: ($("emChEnrol") && $("emChEnrol").value.trim()) || "",
+            chamberAddress: ($("emChAddr") && $("emChAddr").value.trim()) || "",
+            stampText: ($("emChText") && $("emChText").value.trim()) || "TRUE COPY / SELF-ATTESTED",
+          });
+        }
+        chPop.classList.add("hidden");
+        setStatus("Saved Chamber Stamp preset privately in browser localStorage ✓", "ok");
+      });
+      document.addEventListener("click", (e) => {
+        if (!chPop.classList.contains("hidden") && !chPop.contains(e.target) && e.target !== chBtn) {
+          chPop.classList.add("hidden");
+        }
+      });
+    }
+    const shortcutsFoot = document.getElementById("btnOpenShortcuts");
+    if (shortcutsFoot) shortcutsFoot.addEventListener("click", () => {
+      const h = document.getElementById("uxHelpModal");
+      if (h) h.classList.remove("hidden");
+    });
+
+    // Expose clean API for Global Keyboard Shortcut Manager & Command Palette
+    window.eMunshiDeskApi = {
+      undo: performUndo,
+      redo: performRedo,
+      cancelActive: cancelActiveOperation,
+      triggerUpload: () => fileInput.click(),
+      triggerDownload: () => { if (filesList.length) exportFinalPdf(); },
+      applyCourtPreset: applyCourtPresetConfig,
+      hasSelectedPage: () => Boolean(selectedPageUid && pagesList.some((p) => p.uid === selectedPageUid)),
+      deleteSelected: () => {
+        if (!filesList.length) return false;
+        if (selectedPageUid && !$("emPreviewWrap").classList.contains("hidden")) {
+          const i = pagesList.findIndex((p) => p.uid === selectedPageUid);
+          if (i >= 0) {
+            pushUndoSnapshot(`Removed Page ${i + 1}`);
+            pagesList.splice(i, 1);
+            selectedPageUid = pagesList[Math.min(i, pagesList.length - 1)] ? pagesList[Math.min(i, pagesList.length - 1)].uid : null;
+            renderPageGrid();
+            if (window.eMunshiToast) window.eMunshiToast("Page removed — Undo", { type: "info", durationMs: 5000, actionLabel: "Undo", onAction: performUndo });
+            return true;
+          }
+        }
+        return false;
+      },
+      navigatePage: (delta) => {
+        if ($("emPreviewWrap").classList.contains("hidden") || !pagesList.length) return false;
+        let idx = pagesList.findIndex((p) => p.uid === selectedPageUid);
+        idx = idx < 0 ? 0 : Math.max(0, Math.min(pagesList.length - 1, idx + delta));
+        selectedPageUid = pagesList[idx].uid;
+        renderPageGrid();
+        const card = panel.querySelector(`.em-page-card[data-uid="${selectedPageUid}"]`);
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        return true;
+      },
+      reorderSelected: (delta) => {
+        if ($("emPreviewWrap").classList.contains("hidden") || !pagesList.length || !selectedPageUid) return false;
+        const idx = pagesList.findIndex((p) => p.uid === selectedPageUid);
+        const nxt = idx + delta;
+        if (idx < 0 || nxt < 0 || nxt >= pagesList.length) return false;
+        pushUndoSnapshot("Reordered page");
+        [pagesList[idx], pagesList[nxt]] = [pagesList[nxt], pagesList[idx]];
+        renderPageGrid();
+        return true;
+      },
+      rotateSelected: (deg) => {
+        if (!pagesList.length || !selectedPageUid) return false;
+        const p = pagesList.find((x) => x.uid === selectedPageUid);
+        if (!p) return false;
+        pushUndoSnapshot("Rotated page");
+        p.rotation = (p.rotation + deg + 360) % 360;
+        updatePageCardVisuals(p);
+        return true;
+      },
+      zoomSelected: () => {
+        const p = pagesList.find((x) => x.uid === selectedPageUid);
+        if (!p || !window.eMunshiOpenZoom) return;
+        const img = panel.querySelector(`img[data-uid="${p.uid}"]`);
+        if (img && img.src) window.eMunshiOpenZoom(img.src, `Page ${pagesList.indexOf(p) + 1} — ${p.file.name}`);
+      },
+    };
     if ($("emStampPreviewBtn")) $("emStampPreviewBtn").addEventListener("click", applyBulkAnnexureStampsInPreview);
     if ($("emQuickBundleSelect")) $("emQuickBundleSelect").addEventListener("change", () => {
       const selId = $("emQuickBundleSelect").value;

@@ -298,7 +298,16 @@
     return debounced;
   }
 
-  async function apiFetch(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
+  async function apiFetch(url, options = {}, timeoutMs = API_TIMEOUT_MS, _attempt = 0) {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      const offErr = new Error(
+        state.lang === "hi"
+          ? "आप ऑफ़लाइन हैं। लोकल PDF मर्ज और डाउनलोड काम करते रहते हैं — ऑनलाइन आने पर पुनः प्रयास करें।"
+          : "You appear to be offline. Local PDF tools still work — reconnect and click Retry for AI/search."
+      );
+      offErr.isNetwork = true;
+      throw offErr;
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -316,6 +325,11 @@
         throw err;
       }
       if (res.status === 502 || res.status === 503 || res.status === 504) {
+        if (_attempt < 1) {
+          clearTimeout(timer);
+          await new Promise((r) => setTimeout(r, 1500));
+          return apiFetch(url, options, timeoutMs, _attempt + 1);
+        }
         const err = new Error(
           state.lang === "hi"
             ? `सर्वर अभी जाग रहा है (HTTP ${res.status})। कृपया कुछ सेकंड प्रतीक्षा करें और पुनः प्रयास करें।`
@@ -771,6 +785,7 @@
     $("judgmentsSection").classList.toggle("hidden", !isJdg);
     $("internSection").classList.toggle("hidden", !isInt);
     showNotice("");
+    window.dispatchEvent(new CustomEvent("emunshi:tabchange", { detail: { tab } }));
   }
 
   // ---------- Phase 1: e-Filing Ready Kit ----------

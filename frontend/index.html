@@ -50,7 +50,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600&family=Merriweather:wght@700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=17" />
+  <link rel="stylesheet" href="styles.css?v=18" />
 </head>
 <body>
   <!-- Top Header -->
@@ -65,6 +65,10 @@
       </a>
 
       <div class="topbar-actions">
+        <div class="ux-local-badge" title="Core PDF merge, reorder, rotate, deskew & redaction happen in your browser">
+          <span class="ux-green-dot" aria-hidden="true"></span>
+          <span>Processed Locally — 0 Bytes Uploaded</span>
+        </div>
         <div class="status-pill" id="aiStatusPill" title="AI Engine Status">
           <span class="status-dot" id="aiStatusDot"></span>
           <span id="aiStatusText">Checking…</span>
@@ -77,10 +81,11 @@
     </div>
   </header>
 
-  <!-- Understated Zero-Retention Privacy Banner -->
+  <!-- Understated Zero-Retention Privacy & KKD Banner -->
   <div class="trust-banner">
     <div class="container trust-banner-inner">
       <span data-i18n="privacyBanner">🔒 Zero-Retention Privacy: PDFs are processed directly in your browser. Any AI/export temp files are permanently deleted instantly.</span>
+      <span class="ux-kkd-tag">Built for Karkardooma Courts &amp; Delhi District Court e-Filing 3.0 Workflows</span>
     </div>
   </div>
 
@@ -597,15 +602,22 @@
   <footer class="footer" role="contentinfo">
     <div class="container footer-inner">
       <div class="footer-meta">
+        <span class="ux-local-badge ux-local-badge-sm"><span class="ux-green-dot" aria-hidden="true"></span>Processed Locally — 0 Bytes Uploaded</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
         <span>© 2026 Prem Kumar Mishra. All rights reserved.</span>
         <span class="footer-sep" aria-hidden="true">·</span>
-        <span>Contact: <a class="footer-link" href="mailto:premkumarmishra.legal@gmail.com">premkumarmishra.legal@gmail.com</a></span>
+        <span>Contact: <a class="footer-link" href="mailto:premkumarmishra.legal@gmail.com?subject=eMunshi%20Feedback">premkumarmishra.legal@gmail.com</a></span>
       </div>
       <nav class="footer-links" aria-label="Legal information">
         <button type="button" class="footer-link-btn" id="btnOpenPrivacy" data-i18n="footerPrivacy">Privacy Policy</button>
         <span class="footer-sep" aria-hidden="true">·</span>
         <button type="button" class="footer-link-btn" id="btnOpenTerms" data-i18n="footerTerms">Terms &amp; Disclaimer</button>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <button type="button" class="footer-link-btn" id="btnOpenShortcuts" title="Keyboard shortcuts (?)">Shortcuts (?)</button>
       </nav>
+    </div>
+    <div class="container footer-kkd-line">
+      <span>Built for Karkardooma Courts &amp; Delhi District Court e-Filing 3.0 Workflows · Independent, free utility built by a Karkardooma Courts Law Intern. Not affiliated with or endorsed by Delhi District Courts or eCourts.</span>
     </div>
   </footer>
 
@@ -630,9 +642,10 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
-  <script src="app.js?v=15"></script>
+  <script src="app.js?v=16"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-  <script src="instant-desk.js?v=18" defer></script>
+  <script src="instant-desk.js?v=19" defer></script>
+  <script src="ux-upgrades.js?v=1" defer></script>
 </body>
 </html>
